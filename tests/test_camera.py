@@ -183,3 +183,56 @@ def test_camera_held_by_another_program_is_named(monkeypatch):
     monkeypatch.setattr(camera, "list_cameras", lambda: ["EƖgato Virtual Camera"])  # unplugged
     cam.name = None
     assert not cam._connect() and cam.problem is None
+
+
+def _rate_reports(monkeypatch, period: float, nominal: float) -> list[str]:
+    import cv2
+
+    import torti.camera as camera
+
+    class FakeCapture:
+        def __init__(self, *a) -> None:
+            pass
+
+        def isOpened(self):  # noqa: N802 - OpenCV's name
+            return True
+
+        def release(self) -> None:
+            pass
+
+        def set(self, *a) -> bool:
+            return True
+
+        def get(self, prop):
+            return {cv2.CAP_PROP_FOURCC: 0x32595559, cv2.CAP_PROP_FRAME_WIDTH: 64,
+                    cv2.CAP_PROP_FRAME_HEIGHT: 36, cv2.CAP_PROP_FPS: nominal}.get(prop, -1)
+
+        def read(self):
+            time.sleep(period)
+            return True, np.zeros((36, 64, 3), np.uint8)
+
+    monkeypatch.setattr(camera.cv2, "VideoCapture", FakeCapture)
+    monkeypatch.setattr(camera.Camera, "RATE_SKIP", 3)
+    monkeypatch.setattr(camera.Camera, "RATE_S", 0.4)
+    reports = []
+    cam = camera.Camera(index=0, on_change=reports.append)
+    assert cam.open(timeout=2.0)
+    deadline = time.monotonic() + 5
+    while not any("실측" in r for r in reports) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    cam.close()
+    return reports
+
+
+def test_camera_reports_its_measured_frame_rate(monkeypatch):
+    reports = _rate_reports(monkeypatch, period=1 / 50, nominal=50)
+    measured = [r for r in reports if "실측" in r]
+    assert len(measured) == 1 and "YUY2 64x36" in measured[0] and "무압축" in measured[0]
+    fps = int(measured[0].split("YUY2 64x36 ")[1].split("fps")[0])
+    assert 35 <= fps <= 52 and "조명" not in measured[0]  # no hint when the mode's rate is met
+
+
+def test_camera_explains_a_rate_below_its_mode(monkeypatch):
+    reports = _rate_reports(monkeypatch, period=1 / 20, nominal=60)
+    measured = [r for r in reports if "실측" in r]
+    assert len(measured) == 1 and "60fps" in measured[0] and "조명" in measured[0]

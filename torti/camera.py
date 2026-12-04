@@ -71,6 +71,7 @@ class Camera:
 
     STALE_S = 2.0  # a frame older than this is not the desk any more
     GIVE_UP_S = 1.5  # this long without frames: close and reconnect
+    RATE_SKIP, RATE_S = 10, 2.0  # after a connect: frames to skip, then seconds to count for the measured rate
 
     def __init__(self, want: str | None = None, width: int = 1920, height: int = 1080,
                  backend: str = "dshow", index: int | None = None, on_change=None) -> None:
@@ -80,6 +81,7 @@ class Camera:
         self.name: str | None = None  # device actually in use
         self.format = ""  # what the driver delivers, e.g. "YUY2 1920x1080 60fps 무압축"
         self.problem: str | None = None  # why there are no frames, for the view; None when not known
+        self._fmt: tuple[str, int, int] = ("", 0, 0)  # fourcc, width, height of the open mode
         self._forced = index is not None
         self._on_change = on_change
         self.reconnects = 0
@@ -134,10 +136,20 @@ class Camera:
         if self.backend == "dshow":
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUY2"))  # falls back by itself if absent
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        self.format = format_text(fourcc_text(cap.get(cv2.CAP_PROP_FOURCC)), int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                                  int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)), cap.get(cv2.CAP_PROP_FPS))
+        self._fmt = (fourcc_text(cap.get(cv2.CAP_PROP_FOURCC)), int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                     int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        self.format = format_text(*self._fmt, cap.get(cv2.CAP_PROP_FPS))
         self._cap = cap
         return True
+
+    def _rate_text(self, fps: float, nominal: float) -> str:
+        """The measured frame rate for the log, with a hint when it falls short of the camera mode."""
+        self.format = format_text(*self._fmt, fps)
+        text = f"카메라 실측: {self.format}"
+        if nominal > 0 and fps < nominal * 0.8:
+            text += (f" - 카메라 설정은 {nominal:.0f}fps. 조명이 어두우면 카메라가 노출 시간을 늘리느라 "
+                     f"초당 프레임을 줄일 수 있습니다")
+        return text
 
     def open(self, timeout: float = 5.0) -> bool:
         """Start capturing. True if a frame came within ``timeout``; otherwise it keeps trying in
@@ -161,6 +173,7 @@ class Camera:
     def _loop(self) -> None:
         failing_since: float | None = None
         first = True
+        rate: list | None = None  # [frames seen, start time] while measuring the frame rate after a connect
         while self._running:
             cap = self._cap
             if cap is None:
@@ -170,6 +183,7 @@ class Camera:
                     if not first:
                         self.reconnects += 1
                     self._report(f"카메라 연결됨: {self.name or self.index} (index {self.index}, {self.format})")
+                    rate = [0, 0.0]
                 first = False
                 continue
             ok, frame = cap.read()
@@ -183,6 +197,14 @@ class Camera:
                     self._recent.append(frame)
                     self.frame_id += 1
                     self._fresh.notify_all()
+                if rate is not None:  # DirectShow reports no rate until frames flow: count them once
+                    rate[0] += 1
+                    if rate[0] == self.RATE_SKIP:  # the first frames after opening come unevenly
+                        rate[1] = time.monotonic()
+                    elif rate[0] > self.RATE_SKIP and time.monotonic() - rate[1] >= self.RATE_S:
+                        fps = (rate[0] - self.RATE_SKIP) / (time.monotonic() - rate[1])
+                        self._report(self._rate_text(fps, cap.get(cv2.CAP_PROP_FPS)))
+                        rate = None
                 continue
             failing_since = failing_since or time.monotonic()
             if time.monotonic() - failing_since > self.GIVE_UP_S:
