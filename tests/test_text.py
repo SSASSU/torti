@@ -82,3 +82,17 @@ def test_speakable_drops_links_and_sources():
     assert speakable("Gen-5X는 격투 게임용 보드예요. 출처: [Brook](https://brook.com/x), [PDF](https://a.b/c.pdf)") == \
         "Gen-5X는 격투 게임용 보드예요."
     assert speakable("자세한 건 https://example.com/page 에 있어요") == "자세한 건 에 있어요"
+
+
+def test_prompt_echo_is_not_speech():
+    from torti.stt import DEFAULT_PROMPT, echoes_prompt
+
+    project = "전자 · 아케이드 컨트롤러 작업 중 질문. 토르티, Brook, J2, GND."
+    assert echoes_prompt("토르티.", DEFAULT_PROMPT)  # measured: a faint 0.57 s noise came back as this
+    assert echoes_prompt(" 작업 중 질문. ", DEFAULT_PROMPT)
+    assert echoes_prompt("토르티, Brook, J2, GND.", project)
+    assert echoes_prompt("토르티", project)
+    assert not echoes_prompt("토르티 이거 뭐야?", DEFAULT_PROMPT)  # a real question with the name
+    assert not echoes_prompt("J2가 어디야?", project)
+    assert not echoes_prompt("GND", project)  # one vocabulary word may be a short question: kept
+    assert not echoes_prompt("", DEFAULT_PROMPT) and not echoes_prompt("토르티.", None)  # no prompt, no echo

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 
@@ -20,6 +21,17 @@ _HALLUCINATIONS = (
     "MBC 뉴스",
     "다음 영상에서 만나요",
 )
+
+
+def echoes_prompt(text: str, prompt: str | None) -> bool:
+    """Whisper sometimes "hears" its own prompt in a faint noise: a 0.57 s mumble (RMS 0.01) came back
+    as "토르티.", the end of DEFAULT_PROMPT, and went to Claude as a question. Text that is only the
+    name or a whole sentence of the prompt is not speech; anything with other words is kept."""
+    norm = re.sub(r"[\s.,!?~]", "", text)
+    if not norm or not prompt:
+        return False
+    sentences = [re.sub(r"[\s.,!?~]", "", s) for s in re.split(r"[.!?]", prompt)]
+    return norm == "토르티" or norm in {s for s in sentences if s}
 
 
 @dataclass
@@ -71,6 +83,6 @@ class WhisperStt:
             vad_filter=False,  # audio is already endpointed by our VAD
         )
         text = "".join(s.text for s in segments).strip()
-        if any(h in text for h in _HALLUCINATIONS):
+        if any(h in text for h in _HALLUCINATIONS) or echoes_prompt(text, self.initial_prompt):
             text = ""
         return SttResult(text, time.perf_counter() - t, info.language_probability)
