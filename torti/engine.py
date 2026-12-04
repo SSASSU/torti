@@ -109,6 +109,16 @@ class Engine:
         ``open_camera``: None opens it only when photos may be sent; the GUI passes True for its
         preview, and the ``image`` setting alone then decides whether photos are sent.
         """
+        cam = None
+        if open_camera or (open_camera is None and self.s.image != "never"):
+            # First: the capture thread does the work, so the live view is up while the models load
+            # (it used to wait for the CLI check and the STT model, about 10 s).
+            # Keeps trying in the background: a camera plugged in (or replugged) later just works.
+            cam = Camera(self.s.camera, on_change=self.log)
+            cam.rotate = self.s.camera_rotate
+            self.camera = cam
+            cam.open(timeout=0)
+        cam_started = time.monotonic()
         info = check_cli()
         self.emit("cli", info)
         if not info["ok"]:
@@ -135,13 +145,8 @@ class Engine:
         self.rec = Recorder(find_device(self.s.mic, "input"), vad_level=self.s.vad, min_rms=self.s.min_rms)
         self.log(f"마이크: {self.rec.device_name}")
 
-        if open_camera or (open_camera is None and self.s.image != "never"):
-            # Keeps trying in the background: a camera plugged in (or replugged) later just works.
-            cam = Camera(self.s.camera, on_change=self.log)
-            cam.rotate = self.s.camera_rotate
-            self.camera = cam
-            if not cam.open():
-                self.log(f"카메라 아직 없음 ({self.s.camera or '실제 카메라'}) - 연결되면 바로 씁니다")
+        if cam is not None and cam.wait_frame(0, max(0.0, 5.0 - (time.monotonic() - cam_started)))[0] is None:
+            self.log(f"카메라 아직 없음 ({self.s.camera or '실제 카메라'}) - 연결되면 바로 씁니다")
         self.pointer = Pointer(self.s.pointer_model, cwd=workspace_dir())
         self.inspector = Inspector(Pointer(self.s.inspect_model, cwd=workspace_dir()), self.s.long_edge)
         self.history = History(history_dir())
