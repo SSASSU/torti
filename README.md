@@ -60,4 +60,4 @@ py -3.12 -m venv .venv-tts
 음성 명령: "멈춰", "다시 말해줘", "새 대화", "취소", "천천히/빠르게", "기록해 둬, …", "깃허브에 올려줘".
 작업 데이터와 기록은 `%LOCALAPPDATA%\Torti`에 저장됩니다.
 
-점검용 스크립트: `spike/devices_check.py`(장치), `spike/bench_cli.py`(CLI 지연), `spike/e2e_selftest.py`(마이크 없이 전체 1회), `pytest tests`.
+점검용 스크립트: `spike/devices_check.py`(장치), `spike/bench_cli.py`(CLI 지연), `spike/e2e_selftest.py`(마이크 없이 전체 1회), `spike/camera_controls.py`(카메라 형식·조절 항목·화질 비교), `pytest tests`.

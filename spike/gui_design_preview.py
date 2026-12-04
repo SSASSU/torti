@@ -36,9 +36,18 @@ class FakeCam:
 
     def __init__(self, frame) -> None:
         self.frame = frame
+        self.frame_id = 0
 
     def snapshot(self):
         return self.frame.copy()
+
+    def latest(self):
+        return self.frame, self.frame_id
+
+    def wait_frame(self, after: int, timeout: float = 0.2):
+        time.sleep(1 / 60)
+        self.frame_id += 1  # a "new" frame every 1/60 s, like a running camera
+        return self.latest()
 
     def close(self) -> None:
         pass

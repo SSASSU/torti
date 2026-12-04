@@ -11,6 +11,21 @@ import numpy as np
 
 _BACKENDS = {"dshow": cv2.CAP_DSHOW, "msmf": cv2.CAP_MSMF, "any": cv2.CAP_ANY}
 ROTATIONS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+UNCOMPRESSED = {"YUY2", "NV12"}
+
+
+def fourcc_text(code: float) -> str:
+    """CAP_PROP_FOURCC value as text, e.g. 'YUY2'."""
+    c = int(code)
+    return "".join(chr((c >> 8 * i) & 0xFF) for i in range(4)).strip("\0 ")
+
+
+def format_text(fourcc: str, width: int, height: int, fps: float) -> str:
+    """What the camera actually delivers, for the log; compressed video is called out because it
+    costs fine detail (MJPG: about 25% less, with 8x8 blocks, on the Facecam MK.2)."""
+    kind = "무압축" if fourcc in UNCOMPRESSED else "압축 영상 - 화질 손실, USB 3 포트인지 확인"
+    rate = f" {fps:.0f}fps" if fps > 0 else ""  # DirectShow reports -1 until frames flow
+    return f"{fourcc or '?'} {width}x{height}{rate} {kind}"
 
 
 def _com_init() -> None:
@@ -62,6 +77,7 @@ class Camera:
         ``index`` forces a DirectShow index (spikes). ``on_change(text)`` reports connect/disconnect."""
         self.want, self.index, self.width, self.height, self.backend = want, index, width, height, backend
         self.name: str | None = None  # device actually in use
+        self.format = ""  # what the driver delivers, e.g. "YUY2 1920x1080 60fps 무압축"
         self._forced = index is not None
         self._on_change = on_change
         self.reconnects = 0
@@ -69,7 +85,9 @@ class Camera:
         self._cap: cv2.VideoCapture | None = None
         self._frame: np.ndarray | None = None
         self._frame_time = 0.0
+        self.frame_id = 0  # counts frames, so a viewer can tell a new frame from one it already drew
         self._lock = threading.Lock()
+        self._fresh = threading.Condition(self._lock)  # notified on every new frame (wait_frame)
         self._running = False
         self._thread: threading.Thread | None = None
         self._recent: collections.deque[np.ndarray] = collections.deque(maxlen=8)  # for snapshot_still
@@ -97,10 +115,17 @@ class Camera:
         if not cap.isOpened():
             cap.release()
             return False
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # needed for 1080p at full frame rate
+        # Size first, then the pixel format: OpenCV's DirectShow backend applies a FOURCC to the size
+        # already set, and one set before the size is dropped (the old MJPG request never took effect).
+        # Uncompressed YUY2 1080p60 is what the Facecam MK.2 gives over USB 3; real MJPG measured
+        # about 25% less fine detail with visible 8x8 blocks (spike/camera_controls.py --stream).
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        if self.backend == "dshow":
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUY2"))  # falls back by itself if absent
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.format = format_text(fourcc_text(cap.get(cv2.CAP_PROP_FOURCC)), int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                                  int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)), cap.get(cv2.CAP_PROP_FPS))
         self._cap = cap
         return True
 
@@ -134,7 +159,7 @@ class Camera:
                 if self._running and self._connect():
                     if not first:
                         self.reconnects += 1
-                    self._report(f"카메라 연결됨: {self.name or self.index} (index {self.index})")
+                    self._report(f"카메라 연결됨: {self.name or self.index} (index {self.index}, {self.format})")
                 first = False
                 continue
             ok, frame = cap.read()
@@ -146,6 +171,8 @@ class Camera:
                 with self._lock:
                     self._frame, self._frame_time = frame, time.monotonic()
                     self._recent.append(frame)
+                    self.frame_id += 1
+                    self._fresh.notify_all()
                 continue
             failing_since = failing_since or time.monotonic()
             if time.monotonic() - failing_since > self.GIVE_UP_S:
@@ -168,6 +195,21 @@ class Camera:
             if self._frame is None or time.monotonic() - self._frame_time > self.STALE_S:
                 return None
             return self._frame.copy()
+
+    def latest(self) -> tuple[np.ndarray | None, int]:
+        """(latest frame, its frame_id) without copying, for the live view; the frame must only be
+        read (every capture is a new array, so it never changes underneath). None when stale."""
+        with self._lock:
+            if self._frame is None or time.monotonic() - self._frame_time > self.STALE_S:
+                return None, self.frame_id
+            return self._frame, self.frame_id
+
+    def wait_frame(self, after: int, timeout: float = 0.2) -> tuple[np.ndarray | None, int]:
+        """latest(), once a frame newer than ``after`` has come (or ``timeout`` passed): lets a viewer
+        follow the camera frame by frame without polling."""
+        with self._fresh:
+            self._fresh.wait_for(lambda: self.frame_id != after, timeout)
+        return self.latest()
 
     def recent_frames(self, n: int = 8) -> list[np.ndarray]:
         """The last few frames, oldest first (cheap: no copies); [] when the camera is gone.

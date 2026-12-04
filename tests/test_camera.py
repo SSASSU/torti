@@ -45,3 +45,51 @@ def test_for_model_enlarges_small_crops():
     assert img.shape[:2] == (720, 1280)
     tiny = np.zeros((50, 80, 3), np.uint8)  # at most 4x
     assert cv2.imdecode(np.frombuffer(for_model(tiny), np.uint8), cv2.IMREAD_COLOR).shape[:2] == (200, 320)
+
+
+def test_format_text_flags_compressed_video():
+    from torti.camera import format_text, fourcc_text
+
+    assert fourcc_text(0x32595559) == "YUY2"  # what CAP_PROP_FOURCC returns for YUY2
+    assert format_text("YUY2", 1920, 1080, 60.0) == "YUY2 1920x1080 60fps 무압축"
+    assert format_text("YUY2", 1920, 1080, -1.0) == "YUY2 1920x1080 무압축"  # rate unknown before frames
+    assert "압축 영상" in format_text("MJPG", 1920, 1080, 30.0)
+
+
+def test_wait_frame_returns_a_newer_frame_or_times_out():
+    import threading
+
+    cam = Camera("test")
+    assert cam.wait_frame(cam.frame_id, timeout=0.05) == (None, 0)  # nothing yet: gives up quietly
+
+    def deliver():
+        time.sleep(0.05)
+        with cam._lock:
+            cam._frame, cam._frame_time = np.ones((2, 2, 3), np.uint8), time.monotonic()
+            cam.frame_id += 1
+            cam._fresh.notify_all()
+
+    threading.Thread(target=deliver).start()
+    t0 = time.monotonic()
+    frame, frame_id = cam.wait_frame(0, timeout=2.0)
+    assert frame_id == 1 and frame is not None and time.monotonic() - t0 < 1.0  # woken, not timed out
+
+
+def test_preview_qimage_fits_and_owns_its_pixels():
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from torti.gui import preview_qimage, qimage_array
+
+    QApplication.instance() or QApplication([])
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    frame[:, :, 2] = 200  # red in BGR
+    img = preview_qimage(frame, 1479.0, 900.0)
+    assert (img.width(), img.height()) == (1479, 831)  # aspect kept, fitted to the width
+    del frame  # the picture must not point into the frame's memory
+    px = qimage_array(img)[10, 10]
+    assert tuple(px[:3]) == (0, 0, 200)  # BGR(A) order preserved
+    same = preview_qimage(np.full((54, 96, 3), 7, np.uint8), 96, 54)  # no scaling: still a real copy
+    assert qimage_array(same)[0, 0, 0] == 7

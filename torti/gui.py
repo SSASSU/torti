@@ -9,8 +9,10 @@ Placeholder icons are drawn in code until the set in docs/ICONS.md exists.
 
 from __future__ import annotations
 
+import copy
 import html
 import math
+import os
 import re
 import sys
 import threading
@@ -169,6 +171,26 @@ def bgr_to_qimage(bgr: np.ndarray) -> QImage:
     return QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888).copy()
 
 
+def preview_qimage(frame: np.ndarray, w: float, h: float) -> QImage:
+    """Camera picture fitted into ``w`` x ``h`` physical pixels, as a QImage that owns its pixels.
+    Qt's smooth scaling averages areas when shrinking: as sharp as OpenCV's INTER_AREA in about a
+    third of the time (3.6 vs 11 ms for 1080p -> 1350 wide), which lets the view keep up with the
+    camera's 60 fps. RGB32 is Qt's own pixel layout, so the pixmap is made by a plain copy."""
+    fh, fw = frame.shape[:2]
+    scale = min(w / fw, h / fh)
+    tw, th = max(1, int(fw * scale)), max(1, int(fh * scale))
+    bgra = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
+    img = QImage(bgra.data, fw, fh, bgra.strides[0], QImage.Format_RGB32)
+    if (tw, th) == (fw, fh):
+        return img.copy()  # scaled() would share the numpy buffer, which is gone after this returns
+    return img.scaled(tw, th, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+
+
+def qimage_array(img: QImage) -> np.ndarray:
+    """Writable (h, w, 4) BGRA numpy view of a Format_RGB32 QImage, for drawing with OpenCV."""
+    return np.frombuffer(img.bits(), np.uint8).reshape(img.height(), img.bytesPerLine() // 4, 4)[:, :img.width()]
+
+
 def jpeg_to_qimage(jpeg: bytes) -> QImage:
     return bgr_to_qimage(cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR))
 
@@ -300,7 +322,8 @@ class ZoomView(QLabel):
         pm = self.pixmap()
         if pm is None or pm.isNull() or pm.width() < 2:
             return None
-        return QRectF((self.width() - pm.width()) / 2, (self.height() - pm.height()) / 2, pm.width(), pm.height())
+        s = pm.deviceIndependentSize()  # widget units; the pixmap itself holds physical pixels (HiDPI)
+        return QRectF((self.width() - s.width()) / 2, (self.height() - s.height()) / 2, s.width(), s.height())
 
     def wheelEvent(self, e) -> None:  # noqa: N802 - Qt override
         r = self._image_rect()
@@ -331,7 +354,7 @@ class ZoomView(QLabel):
 
 def draw_zoom_hud(img: np.ndarray, full: np.ndarray, rect: tuple[float, float, float, float], factor: float) -> None:
     """On a zoomed view: a minimap of the whole desk at bottom right (the factor is an overlay pill)."""
-    h, w = img.shape[:2]
+    h, w, ch = img.shape
     tw = max(120, w // 5)
     th = round(tw * full.shape[0] / full.shape[1])
     if tw + 24 > w or th + 24 > h:
@@ -341,10 +364,12 @@ def draw_zoom_hud(img: np.ndarray, full: np.ndarray, rect: tuple[float, float, f
     x1, y1, x2, y2 = rect
     a, b = (round(x1 * tw), round(y1 * th)), (round(x2 * tw) - 1, round(y2 * th) - 1)
     thumb[a[1]:b[1], a[0]:b[0]] = (thumb[a[1]:b[1], a[0]:b[0]] / 0.75).clip(0, 255).astype(np.uint8)
-    cv2.rectangle(thumb, a, b, (19, 106, 255), 2, cv2.LINE_AA)  # accent (BGR)
+    if ch == 4:  # drawing straight into a preview QImage (BGRA, opaque)
+        thumb = cv2.cvtColor(thumb, cv2.COLOR_BGR2BGRA)
+    cv2.rectangle(thumb, a, b, (19, 106, 255, 255)[:ch], 2, cv2.LINE_AA)  # accent (BGR)
     ox, oy = w - tw - 12, h - th - 12
     img[oy:oy + th, ox:ox + tw] = thumb
-    cv2.rectangle(img, (ox - 1, oy - 1), (ox + tw, oy + th), (70, 70, 70), 1)
+    cv2.rectangle(img, (ox - 1, oy - 1), (ox + tw, oy + th), (70, 70, 70, 255)[:ch], 1)
 
 
 def draw_marks(img: QImage, marks: list[dict]) -> QPixmap:
@@ -581,6 +606,8 @@ class SessionDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
+    frame_ready = Signal()  # the render thread finished a live picture (queued to the GUI thread)
+
     def __init__(self, settings: Settings, preview: bool = True) -> None:
         super().__init__()
         self.settings = settings
@@ -602,7 +629,18 @@ class MainWindow(QMainWindow):
         self._build_tray()
         self.mini = MiniWindow(self)
         QShortcut(QKeySequence("F11"), self, activated=self.btn_focus.toggle)
-        self._preview = QTimer(self, interval=66, timeout=self._update_view)
+        self._drawn_frame = -1  # camera frame_id on screen; each new frame is drawn once
+        self._still_key = None  # what the shown still picture (marks, reference) was scaled for
+        # The live view shows every camera frame (60 fps, like the official app). A render thread
+        # prepares each picture; the GUI thread only puts it on screen (_show_live).
+        self._live_target: tuple[float, float, float] | None = None  # (w, h, dpr) while live is shown
+        self._rendered: tuple[int, QImage, float, float] | None = None  # (frame_id, picture, dpr, ms)
+        self._rendering = True
+        self.frame_ready.connect(self._show_live)
+        threading.Thread(target=self._render_loop, daemon=True, name="view-render").start()
+        # TORTI_VIEW_FPS=1: print how many camera frames the view showed per second and their cost
+        self._view_stats = [0, 0.0, 0.0, time.monotonic()] if os.environ.get("TORTI_VIEW_FPS") else None
+        self._preview = QTimer(self, interval=33, timeout=self._update_view)  # meters, overlay, still pictures
         self._preview.start()
         threading.Thread(target=self._boot, daemon=True).start()
 
@@ -920,6 +958,7 @@ class MainWindow(QMainWindow):
             return
         self.mini.hide()
         self._preview.stop()
+        self._rendering = False
         self.settings.save()
         self.engine.shutdown()
         self.tray.hide()
@@ -1005,14 +1044,31 @@ class MainWindow(QMainWindow):
         self.settings.image = self.image_mode.currentData()
 
     # ---------------------------------------------------------------- updates
-    def _show_pixmap(self, pm: QPixmap) -> None:
-        self.view.setPixmap(pm.scaled(self.view.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+    def _show_pixmap(self, src: QPixmap | QImage) -> None:
+        """A still picture (marks, reference drawing) fitted to the view in physical pixels (see
+        _update_view). Scaled again only when the picture or the view changes: this runs every tick."""
+        dpr = self.view.devicePixelRatioF()
+        key = (src.cacheKey(), self.view.width(), self.view.height(), dpr)
+        self._drawn_frame = -1  # the live view redraws as soon as it is back
+        if key == self._still_key:
+            self.view.update()  # the overlay (state light) keeps moving
+            return
+        pm = src if isinstance(src, QPixmap) else QPixmap.fromImage(src)
+        out = pm.scaled(self.view.size() * dpr, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        out.setDevicePixelRatio(dpr)
+        self.view.setPixmap(out)
+        self._still_key = key
 
     def _update_view(self) -> None:
         if self.ready and hasattr(self.engine, "rec"):
             db = 20 * math.log10(max(self.engine.rec.level, 1e-6))
             self.mic_meter.set_level((db + 60) / 50)
             self.orb.level = self.mini.orb.level = max(0.0, min(1.0, (db + 50) / 35))
+        self._live_target = self._update_picture()  # one assignment: the render thread reads it
+
+    def _update_picture(self) -> tuple[float, float, float] | None:
+        """Overlay and still pictures. Returns (w, h, dpr) of the view in physical pixels while it shows
+        the live camera, which tells the render thread to keep going; None lets it rest."""
         v = self.view  # overlay: state light, source, zoom
         v.state, v.level, v.phase = self.orb.state, self.orb.level, self.orb.phase
         cam = self.engine.camera
@@ -1020,31 +1076,77 @@ class MainWindow(QMainWindow):
         if self.visual is not None and time.monotonic() < self.visual_until:
             v.source = (C["accent"], self.visual_tag)
             self._show_pixmap(self.visual)
-            return
+            return None
         if self.visual is not None:  # marks expired
             self.visual = None
             self._caption(None)
         if self.reference_image is not None:
             v.source = (C["amber"], "REFERENCE")
-            self._show_pixmap(QPixmap.fromImage(self.reference_image))
-            return
+            self._show_pixmap(self.reference_image)
+            return None
         v.source = (C["mint"], f"LIVE · {cam.name}" if cam and cam.name else "LIVE") if cam else None
         v.zoom = self.engine.zoom.factor
-        full = cam.snapshot() if cam else None
-        if full is None:
-            if cam is not None and self.view.text() != "카메라 다시 연결하는 중…":
-                self.view.setText("카메라 다시 연결하는 중…")  # unplugged or being moved
+        if cam is None or self.isMinimized() or not v.isVisible():
+            return None  # no camera, or nobody is looking
+        if cam.latest()[0] is None:
+            if v.text() != "카메라 다시 연결하는 중…":
+                v.setText("카메라 다시 연결하는 중…")  # unplugged or being moved
+                self._drawn_frame = -1
+            return None
+        # Physical pixels: at 150% Windows scaling a view 900 units wide is 1350 pixels, and a
+        # 900-pixel picture would be stretched by Qt afterwards and look soft next to the camera's app.
+        dpr = v.devicePixelRatioF()
+        return v.width() * dpr, v.height() * dpr, dpr
+
+    def _render_loop(self) -> None:
+        """Render thread: each new camera frame becomes the view's picture here (Qt's pixel layout,
+        area-averaged scaling, zoom minimap), off the GUI thread. OpenCV and Qt's scaling release the
+        GIL, so this runs alongside the UI; the GUI thread only wraps the result (_show_live)."""
+        last, warned = -1, False
+        while self._rendering:
+            target, cam = self._live_target, self.engine.camera
+            if target is None or cam is None:
+                time.sleep(0.03)
+                continue
+            full, frame_id = cam.wait_frame(last)
+            if full is None or frame_id == last:
+                continue
+            last = frame_id
+            t0 = time.perf_counter()
+            try:
+                zoom = copy.copy(self.engine.zoom)  # the GUI may change it meanwhile
+                img = preview_qimage(zoom.crop(full), target[0], target[1])
+                if zoom.active:
+                    draw_zoom_hud(qimage_array(img), full, zoom.rect(), zoom.factor)
+            except Exception as e:  # noqa: BLE001 - one bad frame must not end the live view
+                if not warned:
+                    print(f"[view] render failed: {e!r}", file=sys.stderr, flush=True)
+                    warned = True
+                continue
+            self._rendered = (frame_id, img, target[2], time.perf_counter() - t0)
+            self.frame_ready.emit()
+
+    def _show_live(self) -> None:
+        """GUI thread: put the newest rendered camera picture on screen."""
+        r, v = self._rendered, self.view
+        if r is None or self._live_target is None or r[0] == self._drawn_frame:
             return
-        zoom = self.engine.zoom
-        frame = zoom.crop(full)
-        w, h = self.view.width(), self.view.height()
-        fh, fw = frame.shape[:2]
-        scale = min(w / fw, h / fh)
-        frame = cv2.resize(frame, (max(1, int(fw * scale)), max(1, int(fh * scale))),
-                           interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-        if zoom.active:
-            draw_zoom_hud(frame, full, zoom.rect(), zoom.factor)
-        self.view.setPixmap(QPixmap.fromImage(bgr_to_qimage(frame)))
+        frame_id, img, dpr, render_s = r
+        t0 = time.perf_counter()
+        self._drawn_frame, self._still_key = frame_id, None
+        pm = QPixmap.fromImage(img)
+        pm.setDevicePixelRatio(dpr)
+        v.setPixmap(pm)
+        if self._view_stats is not None:
+            st = self._view_stats
+            st[0] += 1
+            st[1] += render_s
+            st[2] += time.perf_counter() - t0
+            if time.monotonic() - st[3] >= 5:
+                print(f"[view] {st[0] / (time.monotonic() - st[3]):.1f} fps shown, render {st[1] / st[0] * 1000:.1f} ms "
+                      f"(own thread), GUI {st[2] / st[0] * 1000:.1f} ms, {pm.width()}x{pm.height()} px at dpr {dpr:g}",
+                      flush=True)
+                self._view_stats = [0, 0.0, 0.0, time.monotonic()]
 
     # ------------------------------------------------------------------ zoom
     def _zoomable(self) -> bool:
