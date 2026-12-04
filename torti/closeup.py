@@ -117,7 +117,7 @@ def for_model(img: np.ndarray, long_edge: int = 1280) -> bytes:
     scale = min(long_edge / max(h, w), 4.0)
     if scale > 1.05:
         img = cv2.resize(img, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_LANCZOS4)
-    return encode_jpeg(img, long_edge, quality=92)
+    return encode_jpeg(img, long_edge)
 
 
 # Questions about small print or fine detail: worth a close-up before answering.

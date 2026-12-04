@@ -171,19 +171,31 @@ def bgr_to_qimage(bgr: np.ndarray) -> QImage:
     return QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888).copy()
 
 
-def preview_qimage(frame: np.ndarray, w: float, h: float) -> QImage:
-    """Camera picture fitted into ``w`` x ``h`` physical pixels, as a QImage that owns its pixels.
-    Qt's smooth scaling averages areas when shrinking: as sharp as OpenCV's INTER_AREA in about a
-    third of the time (3.6 vs 11 ms for 1080p -> 1350 wide), which lets the view keep up with the
-    camera's 60 fps. RGB32 is Qt's own pixel layout, so the pixmap is made by a plain copy."""
+PAINT_STRETCH_PX = 2_500_000  # a view bigger than this gets the frame's own pixels, stretched while painting
+
+
+def preview_qimage(frame: np.ndarray, w: float, h: float) -> tuple[QImage, float]:
+    """Camera picture fitted into ``w`` x ``h`` physical pixels, in Qt's RGB32 layout (a QImage that
+    owns its pixels), and how much the view must still stretch it (1.0: shown pixel for pixel).
+
+    Runs for every camera frame (60 fps), so it is about CPU time across all threads. Bilinear shrinking
+    (area averaging below half size) looks the same as area averaging (PSNR 47.6 dB against it at 150%
+    scaling) for a fifth of the CPU of Qt's smooth scaling: 4.8 vs 23-30 ms per frame including the
+    color conversion, which is written straight into the QImage. A big view (over PAINT_STRETCH_PX,
+    the full-screen view on a 4K monitor) gets the frame's own pixels instead: making 6 MP here would
+    take 28 ms a frame, while the view stretches it smoothly as it paints in about 9 ms."""
     fh, fw = frame.shape[:2]
     scale = min(w / fw, h / fh)
     tw, th = max(1, int(fw * scale)), max(1, int(fh * scale))
-    bgra = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
-    img = QImage(bgra.data, fw, fh, bgra.strides[0], QImage.Format_RGB32)
-    if (tw, th) == (fw, fh):
-        return img.copy()  # scaled() would share the numpy buffer, which is gone after this returns
-    return img.scaled(tw, th, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    stretch = 1.0
+    if tw * th > PAINT_STRETCH_PX:
+        stretch, tw, th = tw / fw, fw, fh
+    img = QImage(tw, th, QImage.Format_RGB32)
+    dst = qimage_array(img)
+    src = frame if (tw, th) == (fw, fh) else cv2.resize(
+        frame, (tw, th), interpolation=cv2.INTER_AREA if scale < 0.5 else cv2.INTER_LINEAR)
+    cv2.cvtColor(src, cv2.COLOR_BGR2BGRA, dst=dst)
+    return img, stretch
 
 
 def qimage_array(img: QImage) -> np.ndarray:
@@ -218,9 +230,42 @@ class ZoomView(QLabel):
         self._ko.setPixelSize(13)
         self._ko_bold = QFont(self._ko)
         self._ko_bold.setBold(True)
+        self._pm: QPixmap | None = None  # the picture shown; drawn here, not by QLabel (see setPixmap)
+
+    def setPixmap(self, pm: QPixmap) -> None:  # noqa: N802 - Qt override
+        """Show a picture; it is drawn by paintEvent. QLabel.setPixmap would re-lay out the window on
+        every call (60 times a second for the live view) and keep the picture as a QIcon, which drops
+        a device pixel ratio other than the screen's (a picture the view stretches)."""
+        if self.text():
+            QLabel.setText(self, "")  # a message ("카메라 다시 연결하는 중…") gives way to the picture
+        self._pm = pm
+        self.update()
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt override
+        self._pm = None
+        super().setText(text)
+        self.update()
+
+    def clear(self) -> None:
+        self._pm = None
+        super().clear()
+        self.update()
 
     def paintEvent(self, e) -> None:  # noqa: N802
-        super().paintEvent(e)
+        pm = self._pm
+        if pm is None or pm.isNull():
+            super().paintEvent(e)  # a message
+        else:
+            QFrame.paintEvent(self, e)  # background and frame, as QLabel would
+            p = QPainter(self)
+            r = self._image_rect()
+            if abs(pm.devicePixelRatio() - self.devicePixelRatioF()) > 0.01:
+                # fewer pixels than its place on screen (the big view, see preview_qimage): stretch smoothly
+                p.setRenderHint(QPainter.SmoothPixmapTransform)
+                p.drawPixmap(r, pm, QRectF(pm.rect()))
+            else:
+                p.drawPixmap(r.topLeft(), pm)  # pixel for pixel
+            p.end()
         r = self._image_rect()
         if r is None:
             return
@@ -319,7 +364,7 @@ class ZoomView(QLabel):
         p.drawText(box.adjusted(44, 0, -12, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
 
     def _image_rect(self) -> QRectF | None:
-        pm = self.pixmap()
+        pm = self._pm
         if pm is None or pm.isNull() or pm.width() < 2:
             return None
         s = pm.deviceIndependentSize()  # widget units; the pixmap itself holds physical pixels (HiDPI)
@@ -636,6 +681,9 @@ class MainWindow(QMainWindow):
         self._live_target: tuple[float, float, float] | None = None  # (w, h, dpr) while live is shown
         self._rendered: tuple[int, QImage, float, float] | None = None  # (frame_id, picture, dpr, ms)
         self._rendering = True
+        # OpenCV's worker pool spins between calls: fed 60 frames a second it used 0.47 cores (11
+        # threads) for work one thread does in a few ms. Torti's other OpenCV work is small.
+        cv2.setNumThreads(1)
         self.frame_ready.connect(self._show_live)
         threading.Thread(target=self._render_loop, daemon=True, name="view-render").start()
         # TORTI_VIEW_FPS=1: print how many camera frames the view showed per second and their cost
@@ -1099,9 +1147,9 @@ class MainWindow(QMainWindow):
         return v.width() * dpr, v.height() * dpr, dpr
 
     def _render_loop(self) -> None:
-        """Render thread: each new camera frame becomes the view's picture here (Qt's pixel layout,
-        area-averaged scaling, zoom minimap), off the GUI thread. OpenCV and Qt's scaling release the
-        GIL, so this runs alongside the UI; the GUI thread only wraps the result (_show_live)."""
+        """Render thread: each new camera frame becomes the view's picture here (scaling, Qt's pixel
+        layout, zoom minimap), off the GUI thread. OpenCV releases the GIL, so this runs alongside the
+        UI; the GUI thread only wraps the result (_show_live)."""
         last, warned = -1, False
         while self._rendering:
             target, cam = self._live_target, self.engine.camera
@@ -1115,7 +1163,7 @@ class MainWindow(QMainWindow):
             t0 = time.perf_counter()
             try:
                 zoom = copy.copy(self.engine.zoom)  # the GUI may change it meanwhile
-                img = preview_qimage(zoom.crop(full), target[0], target[1])
+                img, stretch = preview_qimage(zoom.crop(full), target[0], target[1])
                 if zoom.active:
                     draw_zoom_hud(qimage_array(img), full, zoom.rect(), zoom.factor)
             except Exception as e:  # noqa: BLE001 - one bad frame must not end the live view
@@ -1123,7 +1171,8 @@ class MainWindow(QMainWindow):
                     print(f"[view] render failed: {e!r}", file=sys.stderr, flush=True)
                     warned = True
                 continue
-            self._rendered = (frame_id, img, target[2], time.perf_counter() - t0)
+            # pixmap pixels per widget unit: the screen's ratio, less when the view stretches the picture
+            self._rendered = (frame_id, img, target[2] / stretch, time.perf_counter() - t0)
             self.frame_ready.emit()
 
     def _show_live(self) -> None:

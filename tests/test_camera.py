@@ -86,10 +86,43 @@ def test_preview_qimage_fits_and_owns_its_pixels():
     QApplication.instance() or QApplication([])
     frame = np.zeros((1080, 1920, 3), np.uint8)
     frame[:, :, 2] = 200  # red in BGR
-    img = preview_qimage(frame, 1479.0, 900.0)
-    assert (img.width(), img.height()) == (1479, 831)  # aspect kept, fitted to the width
+    img, stretch = preview_qimage(frame, 1479.0, 900.0)
+    assert (img.width(), img.height(), stretch) == (1479, 831, 1.0)  # aspect kept, fitted to the width
     del frame  # the picture must not point into the frame's memory
     px = qimage_array(img)[10, 10]
-    assert tuple(px[:3]) == (0, 0, 200)  # BGR(A) order preserved
-    same = preview_qimage(np.full((54, 96, 3), 7, np.uint8), 96, 54)  # no scaling: still a real copy
-    assert qimage_array(same)[0, 0, 0] == 7
+    assert tuple(px) == (0, 0, 200, 255)  # BGRA order, opaque (RGB32 needs alpha 0xFF)
+    same, stretch = preview_qimage(np.full((54, 96, 3), 7, np.uint8), 96, 54)  # no scaling: still a real copy
+    assert qimage_array(same)[0, 0, 0] == 7 and stretch == 1.0
+    crop = np.full((1080, 1920, 3), 9, np.uint8)[100:500, 200:900]  # a zoom crop is a strided view
+    img, _ = preview_qimage(crop, 1400, 800)
+    assert (img.width(), img.height()) == (1400, 800) and qimage_array(img)[799, 1399, 0] == 9
+
+
+def test_preview_qimage_leaves_big_stretches_to_the_view():
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from torti.gui import PAINT_STRETCH_PX, preview_qimage
+
+    QApplication.instance() or QApplication([])
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    img, stretch = preview_qimage(frame, 3600, 1900)  # full-screen view on a 4K monitor
+    assert 3377 * 1900 > PAINT_STRETCH_PX
+    assert (img.width(), img.height()) == (1920, 1080)  # the frame's own pixels
+    assert abs(stretch - 1900 / 1080) < 0.01  # the view draws it this much bigger, smoothly
+
+
+def test_encode_jpeg_keeps_full_color_resolution():
+    from torti.camera import encode_jpeg
+
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    frame[:, ::4] = (0, 0, 255)  # thin red stripes, like resistor bands
+    jpeg = encode_jpeg(frame)
+    sof = jpeg.index(b"\xff\xc0")  # baseline frame header: per component id, sampling factors, table
+    height, width = int.from_bytes(jpeg[sof + 5:sof + 7], "big"), int.from_bytes(jpeg[sof + 7:sof + 9], "big")
+    assert (width, height) == (1280, 720)  # long edge limit: what the image tokens depend on
+    components = jpeg[sof + 9]
+    factors = [jpeg[sof + 10 + 3 * i + 1] for i in range(components)]
+    assert components == 3 and factors == [0x11, 0x11, 0x11]  # 4:4:4, no chroma subsampling

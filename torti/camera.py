@@ -242,13 +242,17 @@ def jpeg_size(jpeg: bytes) -> tuple[int, int]:
     return img.shape[1], img.shape[0]
 
 
-def encode_jpeg(frame: np.ndarray, max_long_edge: int = 1280, quality: int = 85) -> bytes:
-    """Downscale and compress for upload (FR-17): enough detail to read, fewer image tokens."""
+def encode_jpeg(frame: np.ndarray, max_long_edge: int = 1280, quality: int = 92) -> bytes:
+    """Downscale and compress for upload (FR-17). Image tokens follow the pixel size only, so the
+    size limit saves tokens while the JPEG itself can be good: quality 92 with full color resolution
+    (4:4:4; the usual 4:2:0 halves it, which smears thin color stripes such as resistor bands).
+    Measured on a 1280-wide desk photo against q85 4:2:0: fine detail 33.1 -> 37.5 dB PSNR, 165 -> 320 KB."""
     h, w = frame.shape[:2]
     scale = max_long_edge / max(h, w)
     if scale < 1:
         frame = cv2.resize(frame, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality,
+                                           cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444])
     if not ok:
         raise RuntimeError("JPEG encoding failed")
     return buf.tobytes()
