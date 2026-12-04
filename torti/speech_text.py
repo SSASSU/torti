@@ -109,18 +109,34 @@ def spell_numbers(text: str) -> str:
     return re.sub(r"\d+", lambda m: sino(int(m.group())), text)
 
 
-def first_chunk(text: str, max_chars: int = 16) -> tuple[str, str]:
-    """Split a long opening at the first comma or !/? so the first audio starts sooner.
+# Korean names of Latin letters: the Korean voice reads "USB" as a word ("우스브", "우셉"; measured by
+# transcribing its samples), so capitals are spelled out the way people say them at the bench.
+_LETTER_NAMES = dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                         "에이 비 씨 디 이 에프 지 에이치 아이 제이 케이 엘 엠 엔 오 피 큐 알 에스 티 유 브이 더블유 엑스 와이 제트".split()))
+_LETTER_WORDS = {"OLED": "올레드", "UART": "유아트", "NAND": "낸드", "RAM": "램", "ROM": "롬", "DIP": "딥",
+                 "JTAG": "제이태그", "WIFI": "와이파이", "LAN": "랜", "UNO": "우노"}  # said as words
 
-    Slow neural voices take about as long to make audio as to play it, so "좋아요!" alone is
-    heard ~1 s earlier than the whole sentence.
+
+def spell_letters(text: str) -> str:
+    """Capital-letter names and parts -> how they are said: USB랑 -> 유에스비랑, LM삼일칠 -> 엘엠삼일칠.
+    Words with small letters (Brook, Arduino, LEDs) are left to the voice."""
+    return re.sub(r"(?<![A-Za-z])[A-Z]+(?![A-Za-z])",
+                  lambda m: _LETTER_WORDS.get(m.group(), "".join(_LETTER_NAMES[c] for c in m.group())), text)
+
+
+def first_chunk(text: str, max_chars: int = 16, min_head: int = 8) -> tuple[str, str]:
+    """Split a long opening at a comma or !/? so the first audio starts sooner.
+
+    Slow neural voices take about as long to make audio as to play it, so the first phrase alone is
+    heard earlier than the whole sentence. Not a short call like "오케이," or "좋아요!": said on its
+    own it ends like a full stop and the rest starts over, which sounds read out by a machine.
     """
     if len(text) <= max_chars:
         return text, ""
-    m = re.search(r"[,，!?！？]\s+", text[3:34])
+    m = re.search(r"[,，!?！？]\s+", text[min_head:34])
     if not m:
         return text, ""
-    cut = 3 + m.end()
+    cut = min_head + m.end()
     return text[:cut].strip(), text[cut:].strip()
 
 

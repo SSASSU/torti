@@ -4,7 +4,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from torti.intent import match_command, match_note, needs_image  # noqa: E402
-from torti.speech_text import SentenceSplitter, first_chunk, sino, speakable, spell_numbers  # noqa: E402
+from torti.speech_text import (  # noqa: E402
+    SentenceSplitter, first_chunk, sino, speakable, spell_letters, spell_numbers)
 
 
 def test_korean_number_reading():
@@ -17,8 +18,10 @@ def test_korean_number_reading():
 
 
 def test_first_chunk_splits_long_opening_at_comma():
-    assert first_chunk("좋아요! 이제 LED 열여섯 개를 달 차례예요.") == ("좋아요!", "이제 LED 열여섯 개를 달 차례예요.")
-    assert first_chunk("네, 우퍼 구멍부터 뚫어요.") == ("네, 우퍼 구멍부터 뚫어요.", "")  # comma within 3 chars: keep
+    # a short call stays with its sentence: alone it ended like a full stop and sounded robotic
+    assert first_chunk("좋아요! 이제 LED 열여섯 개를 달 차례예요.") == ("좋아요! 이제 LED 열여섯 개를 달 차례예요.", "")
+    assert first_chunk("오케이, 오늘 납땜 연습 잘했어.") == ("오케이, 오늘 납땜 연습 잘했어.", "")
+    assert first_chunk("네, 우퍼 구멍부터 뚫어요.") == ("네, 우퍼 구멍부터 뚫어요.", "")
     head, rest = first_chunk("우퍼 구멍 지름은 백이십팔 밀리미터이고, 트위터 쪽은 기록이 없어요.")
     assert head == "우퍼 구멍 지름은 백이십팔 밀리미터이고," and rest == "트위터 쪽은 기록이 없어요."
     assert first_chunk("짧은 문장.") == ("짧은 문장.", "")
@@ -96,3 +99,12 @@ def test_prompt_echo_is_not_speech():
     assert not echoes_prompt("J2가 어디야?", project)
     assert not echoes_prompt("GND", project)  # one vocabulary word may be a short question: kept
     assert not echoes_prompt("", DEFAULT_PROMPT) and not echoes_prompt("토르티.", None)  # no prompt, no echo
+
+
+def test_capital_letters_are_said_as_letter_names():
+    assert spell_letters("USB랑 인두 전원만 끄고 쉬어.") == "유에스비랑 인두 전원만 끄고 쉬어."
+    assert spell_letters("선 떨어진 OLED 케이블") == "선 떨어진 올레드 케이블"
+    assert spell_letters(spell_numbers("LM317과 1N5408, J2")) == "엘엠삼일칠과 일엔오사공팔, 제이이"
+    assert spell_letters("A 버튼은 GND로") == "에이 버튼은 지엔디로"
+    assert spell_letters("Brook 보드, Arduino, LEDs") == "Brook 보드, Arduino, LEDs"  # words with small letters stay
+    assert spell_letters("USB-C 단자") == "유에스비-씨 단자"

@@ -2,9 +2,11 @@
 reference recording whose timbre it copies (voice prompt).
 
 The female voice is made from Windows' own Korean voice "Microsoft Heami" (OneCore, installed with
-Korean speech), so nothing is downloaded and no real person's voice is copied. Chatterbox keeps its
-own natural delivery and takes the timbre. Kept to ~6 s: the vocoder works on prompt + sentence, so
-a longer prompt makes every sentence slower (the built-in voice's prompt is ~6.3 s).
+Korean speech), so nothing is downloaded and no real person's voice is copied. Chatterbox takes the
+timbre and also the pace: Heami at its normal rate made a slow, read-out voice (4.2-4.4 syllables/s
+against 6.4-6.9 for the built-in voice, transcribed samples, spike/voice_sample_check.py), so the
+reference is read 20% faster (5.8). Kept short: the vocoder works on prompt + sentence, so a longer
+prompt makes every sentence slower (the built-in voice's prompt is ~6.3 s, this one 5.1 s).
 """
 
 from __future__ import annotations
@@ -17,7 +19,8 @@ from .paths import data_dir
 VOICES = {"male": "Chatterbox 기본 (남성)", "female": "Heami 음색 (여성)"}
 _ONECORE = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices"
 # Plain, warm, everyday sentences: the reference sets timbre and a little of the delivery.
-REFERENCE_TEXT = "안녕하세요, 토르티예요. 인두는 삼백오십 도면 충분해요."  # ~6.3 s in Heami's voice
+REFERENCE_TEXT = "안녕하세요, 토르티예요. 인두는 삼백오십 도면 충분해요."  # 5.1 s at rate 2 (6.3 s at 0)
+REFERENCE_RATE = 2  # SAPI -10..10
 
 
 def reference_path(voice: str) -> Path | None:
@@ -25,7 +28,7 @@ def reference_path(voice: str) -> Path | None:
     if voice in (None, "", "male"):
         return None
     if voice == "female":
-        path = data_dir() / "voices" / "female_heami.wav"
+        path = data_dir() / "voices" / f"female_heami_r{REFERENCE_RATE}.wav"  # a new rate makes a new file
         if not path.exists():
             make_heami_reference(path)
         return path
@@ -33,7 +36,7 @@ def reference_path(voice: str) -> Path | None:
     return path if path.exists() else None
 
 
-def make_heami_reference(path: Path, text: str = REFERENCE_TEXT) -> Path:
+def make_heami_reference(path: Path, text: str = REFERENCE_TEXT, rate: int = REFERENCE_RATE) -> Path:
     import win32com.client
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -49,6 +52,7 @@ def make_heami_reference(path: Path, text: str = REFERENCE_TEXT) -> Path:
     stream.Open(str(path), 3)
     voice = win32com.client.Dispatch("SAPI.SpVoice")
     voice.Voice = tokens[0]
+    voice.Rate = rate
     voice.AudioOutputStream = stream
     voice.Speak(text)
     stream.Close()

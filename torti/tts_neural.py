@@ -22,7 +22,7 @@ import numpy as np
 import sounddevice as sd
 
 from . import ROOT
-from .speech_text import first_chunk, spell_numbers
+from .speech_text import first_chunk, spell_letters, spell_numbers
 
 WORKER_PYTHON = ROOT / ".venv-tts" / "Scripts" / "python.exe"
 MOOD_EXAGGERATION = {"차분": 0.4, "진지": 0.35, "활기": 0.65, "장난스러움": 0.8, "친근": 0.5}
@@ -108,7 +108,7 @@ class NeuralTts:
 
     # ------------------------------------------------------------- interface
     def say(self, text: str) -> None:
-        text = spell_numbers(text).strip()
+        text = spell_letters(spell_numbers(text)).strip()
         if not text:
             return
         parts = [text]
