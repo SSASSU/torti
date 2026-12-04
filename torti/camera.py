@@ -12,6 +12,7 @@ import numpy as np
 _BACKENDS = {"dshow": cv2.CAP_DSHOW, "msmf": cv2.CAP_MSMF, "any": cv2.CAP_ANY}
 ROTATIONS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 UNCOMPRESSED = {"YUY2", "NV12"}
+CAMERA_BUSY = "다른 앱이 카메라를 쓰는 중 · Camera Hub 등을 닫아 주세요"
 
 
 def fourcc_text(code: float) -> str:
@@ -78,6 +79,7 @@ class Camera:
         self.want, self.index, self.width, self.height, self.backend = want, index, width, height, backend
         self.name: str | None = None  # device actually in use
         self.format = ""  # what the driver delivers, e.g. "YUY2 1920x1080 60fps 무압축"
+        self.problem: str | None = None  # why there are no frames, for the view; None when not known
         self._forced = index is not None
         self._on_change = on_change
         self.reconnects = 0
@@ -110,11 +112,19 @@ class Camera:
 
     def _connect(self) -> bool:
         if not self._pick():
+            self.problem = None  # not plugged in (yet): waiting is all there is to say
             return False
         cap = cv2.VideoCapture(self.index, _BACKENDS[self.backend])
         if not cap.isOpened():
             cap.release()
+            # Listed but refusing to open: another program has it. The camera's own app (Camera Hub)
+            # holds it exclusively, and Torti would otherwise just say "reconnecting" forever.
+            if self.problem is None:
+                self._report(f"카메라를 열 수 없음: {self.name or self.index} - 다른 프로그램(Camera Hub 등)이 "
+                             f"쓰고 있으면 닫아 주세요. 닫으면 바로 연결합니다")
+            self.problem = CAMERA_BUSY
             return False
+        self.problem = None
         # Size first, then the pixel format: OpenCV's DirectShow backend applies a FOURCC to the size
         # already set, and one set before the size is dropped (the old MJPG request never took effect).
         # Uncompressed YUY2 1080p60 is what the Facecam MK.2 gives over USB 3; real MJPG measured

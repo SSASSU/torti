@@ -145,3 +145,41 @@ def test_zoom_minimap_draws_reuses_and_skips_small_views():
     assert again is thumb  # reused, not made again
     assert draw_zoom_hud(np.zeros((80, 130, 4), np.uint8), full, (0, 0, 1, 1), 1.5) is None  # no room for 120 px
     assert zoom_thumb(cv2.rotate(full, cv2.ROTATE_90_CLOCKWISE), 120, 213).shape == (213, 120, 3)
+
+
+def test_camera_held_by_another_program_is_named(monkeypatch):
+    import cv2
+
+    import torti.camera as camera
+
+    class FakeCapture:
+        free = False
+
+        def __init__(self, *a) -> None:
+            pass
+
+        def isOpened(self):  # noqa: N802 - OpenCV's name
+            return FakeCapture.free
+
+        def release(self) -> None:
+            pass
+
+        def set(self, *a) -> bool:
+            return True
+
+        def get(self, prop):
+            return {cv2.CAP_PROP_FOURCC: 0x32595559, cv2.CAP_PROP_FRAME_WIDTH: 1920,
+                    cv2.CAP_PROP_FRAME_HEIGHT: 1080}.get(prop, -1)
+
+    monkeypatch.setattr(camera, "list_cameras", lambda: ["EƖgato Virtual Camera", "Elgato Facecam MK.2"])
+    monkeypatch.setattr(camera.cv2, "VideoCapture", FakeCapture)
+    reports = []
+    cam = camera.Camera(on_change=reports.append)
+    assert not cam._connect() and not cam._connect()  # listed, but another program holds it
+    assert cam.problem == camera.CAMERA_BUSY and cam.name == "Elgato Facecam MK.2"
+    assert len(reports) == 1 and "Camera Hub" in reports[0]  # said once, not every second
+    FakeCapture.free = True
+    assert cam._connect() and cam.problem is None and cam.format.startswith("YUY2 1920x1080")
+    monkeypatch.setattr(camera, "list_cameras", lambda: ["EƖgato Virtual Camera"])  # unplugged
+    cam.name = None
+    assert not cam._connect() and cam.problem is None

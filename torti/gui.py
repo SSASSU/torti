@@ -1151,9 +1151,10 @@ class MainWindow(QMainWindow):
         v.zoom = self.engine.zoom.factor
         if cam is None or self.isMinimized() or not v.isVisible():
             return None  # no camera, or nobody is looking
-        if cam.latest()[0] is None:
-            if v.text() != "카메라 다시 연결하는 중…":
-                v.setText("카메라 다시 연결하는 중…")  # unplugged or being moved
+        if cam.latest()[0] is None:  # starting, unplugged, being moved, or held by another program
+            msg = getattr(cam, "problem", None) or ("카메라 다시 연결하는 중…" if cam.frame_id else "카메라 연결하는 중…")
+            if v.text() != msg:
+                v.setText(msg)
                 self._drawn_frame = -1
             return None
         # Physical pixels: at 150% Windows scaling a view 900 units wide is 1350 pixels, and a
