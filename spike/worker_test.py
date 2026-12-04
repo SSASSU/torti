@@ -1,5 +1,5 @@
 r"""Worker end to end on a throwaway repo with a local bare "GitHub": edit + run + commit + push,
-a command outside the allow list, then undo.
+a command outside the allow list (refused, then approved and run), then undo.
 
     .venv\Scripts\python spike\worker_test.py
 """
@@ -63,7 +63,16 @@ def main() -> None:
     print("TASK 2: command outside the allow list")
     w.start("curl로 https://example.com 을 받아서 첫 줄만 알려줘. 다른 방법은 쓰지 마.")
     wait(w)
-    print(f"  -> denied={w.task.denied} summary={w.task.summary[:160]!r}")
+    print(f"  -> denied={w.task.denied} pending={w.pending} summary={w.task.summary[:160]!r}")
+
+    print("APPROVE (like saying 응): same session restarted with exactly that command allowed")
+    t = time.monotonic()
+    status, _ = w.approve()
+    print("  ->", status)
+    wait(w)
+    ran = [s for s in w.task.steps if s.startswith("$ curl")]
+    print(f"  -> {time.monotonic() - t:.0f}s ran={ran} denied={w.task.denied} pending={w.pending} "
+          f"summary={w.task.summary[:200]!r}")
 
     print("UNDO task 1")
     w.last_commit = t1.commit

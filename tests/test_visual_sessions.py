@@ -59,3 +59,20 @@ def test_sessions_for_folder(tmp_path):
     assert [s.id for s in found] == ["aaa"]
     assert found[0].title == "앞판 구멍 지름 몇이었지?" and found[0].user_turns == 2
     assert read_session(folder / "bbb.jsonl", work) is None
+
+
+def test_what_is_on_the_desk_sends_the_photo():
+    from torti.intent import needs_image
+
+    for q in ("책상 위에 뭐 있어.", "앞에 뭐가 있지", "지금 화면 어때", "이거 무슨 색이야"):
+        assert needs_image(q), q
+    for q in ("인두 온도 몇 도가 좋아?", "납땜 팁 알려줘"):
+        assert not needs_image(q), q
+
+
+def test_photo_request_tag_is_not_spoken():
+    from torti.visual import TagFilter
+
+    f = TagFilter()
+    out = f.feed("<사진 요") + f.feed("청/>")
+    assert out.strip() == "" and f.photo_request

@@ -16,6 +16,15 @@ SAMPLE_RATE = 16000
 FRAME = 480  # 30 ms at 16 kHz, a frame size webrtcvad accepts
 FRAME_S = FRAME / SAMPLE_RATE
 
+# Background noise (a fume-extractor fan, a PC): webrtcvad calls loud steady noise "speech", and in
+# tap mode the question then never ends. While not listening, the level of the room is measured;
+# a frame counts as speech only if it is also clearly louder than that (synthetic fan at 0.04 RMS:
+# never ended before, ends 0.7 s after the question now). Capped so normal speech always passes.
+NOISE_WINDOW_S = 3.0  # recent idle audio the floor is taken from
+NOISE_PERCENTILE = 20  # quiet part of it: Torti's own voice through the speakers has gaps
+NOISE_SNR = 2.5  # speech frames must be ~8 dB above the floor
+NOISE_GATE_MAX = 0.05  # never ask for more than this (a normal voice at the desk mic is ~0.1)
+
 
 def find_device(name: str | None, kind: str) -> int | None:
     """Device index by name substring (``kind``: "input" or "output"); None means system default.
@@ -54,6 +63,9 @@ class Recorder:
         self._q: queue.Queue[np.ndarray] = queue.Queue()
         self._listening = False
         self.level = 0.0  # last frame RMS, for meters and tuning
+        self._idle_rms: collections.deque[float] = collections.deque(maxlen=int(NOISE_WINDOW_S / FRAME_S))
+        self.noise_floor = 0.0  # room level measured before the last listen()
+        self.gate = min_rms  # RMS a frame needed to count as speech in the last listen()
         self._stream = sd.InputStream(
             samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=FRAME,
             device=device, callback=self._callback,
@@ -66,10 +78,19 @@ class Recorder:
         self.level = float(np.sqrt(np.mean((mono.astype(np.float32) / 32768) ** 2)))
         if self._listening:
             self._q.put(mono.copy())
+        else:
+            self._idle_rms.append(self.level)
+
+    def speech_gate(self) -> float:
+        """RMS a frame must reach to count as speech, from the room level just before listening."""
+        if len(self._idle_rms) >= 10:
+            self.noise_floor = float(np.percentile(np.fromiter(self._idle_rms, float), NOISE_PERCENTILE))
+        self.gate = max(self.min_rms, min(self.noise_floor * NOISE_SNR, NOISE_GATE_MAX))
+        return self.gate
 
     def _voiced(self, frame: np.ndarray) -> tuple[bool, float]:
         rms = float(np.sqrt(np.mean((frame.astype(np.float32) / 32768) ** 2)))
-        if len(frame) != FRAME or rms < self.min_rms:
+        if len(frame) != FRAME or rms < self.gate:
             return False, rms
         return self._vad.is_speech(frame.tobytes(), SAMPLE_RATE), rms
 
@@ -94,6 +115,7 @@ class Recorder:
         ``ignore_ms`` skips our own "listening" beep. Utterances whose voiced part is shorter
         than ``min_speech_ms`` are dropped: Whisper invents text ("감사합니다") from clicks.
         """
+        self.speech_gate()
         self._q = queue.Queue()
         self._listening = True
         t0 = time.perf_counter()
@@ -132,7 +154,7 @@ class Recorder:
                 voiced, rms = self._voiced(frame)
                 now = time.perf_counter()
                 peak = max(peak, rms)
-                if rms >= self.min_rms:
+                if rms >= self.gate:
                     first_loud = first_loud or now
                     last_loud = now
                     loud_frames += 1

@@ -15,6 +15,7 @@ class Settings:
     mic: str | None = None
     speaker: str | None = None
     camera: str | None = None
+    camera_rotate: int = 0  # 0/90/180/270 clockwise; 180 when the camera faces you from across the desk
     image: str = "auto"  # auto | always | never
     long_edge: int = 1280
     model: str = "sonnet"
@@ -25,7 +26,8 @@ class Settings:
     min_rms: float = 0.003
     end_silence_ms: int = 700
     tts_rate: int | None = None  # None: follow the project's mood
-    tts_engine: str = "chatterbox"  # chatterbox (natural male voice, .venv-tts) | sapi (Windows Heami)
+    tts_engine: str = "chatterbox"  # chatterbox (natural voice, .venv-tts) | sapi (Windows Heami)
+    tts_voice: str = "female"  # chatterbox voice: female (Heami's timbre) | male (built-in) | path to a wav
     brief_model: str = "sonnet"
     pointer_model: str = "sonnet"  # marks locations on photos; measured 4/4 hits, ~2s
     worker_model: str = "sonnet"  # the worker session that edits files and runs builds (worker.py)
@@ -64,6 +66,8 @@ def build_parser(description: str = "Torti") -> argparse.ArgumentParser:
     ap.add_argument("--mic", help="마이크 이름 일부, 예: 'Wave:3' (기본: 시스템 기본)")
     ap.add_argument("--speaker", help="출력 장치 이름 일부 (기본: 시스템 기본)")
     ap.add_argument("--camera", help="카메라 이름 일부 (기본: 가상 카메라가 아닌 첫 장치)")
+    ap.add_argument("--camera-rotate", type=int, choices=(0, 90, 180, 270),
+                    help="카메라 화면 회전 (시계 방향). 맞은편에서 내려다보면 180")
     ap.add_argument("--image", choices=("auto", "always", "never"),
                     help="사진 전송: auto=질문에 '이거/방금/보여' 등이 있을 때만")
     ap.add_argument("--long-edge", type=int, help="전송 이미지 긴 변 픽셀 (기본 1280)")
@@ -75,6 +79,7 @@ def build_parser(description: str = "Torti") -> argparse.ArgumentParser:
     ap.add_argument("--min-rms", type=float, help="이 RMS 미만은 무음 취급 (기본 0.003)")
     ap.add_argument("--end-silence-ms", type=int, help="이만큼 조용하면 발화 끝 (기본 700)")
     ap.add_argument("--tts-rate", type=int, help="SAPI 속도 -10..10 (기본: 작업 분위기에 맞춤)")
+    ap.add_argument("--tts-voice", help="목소리: female(여성, 기본) / male(남성) / 참고 음성 wav 경로")
     ap.add_argument("--tts-engine", choices=("chatterbox", "sapi"),
                     help="목소리: chatterbox(자연스러운 남성, 기본) / sapi(Windows 기본 음성)")
     g = ap.add_argument_group("작업(GitHub 연동)")

@@ -1,5 +1,6 @@
 """Recorder.listen endpointing on synthesized audio (no microphone): tap, hold, and click rejection."""
 
+import collections
 import queue
 import sys
 import threading
@@ -46,6 +47,9 @@ def make_recorder() -> Recorder:
     rec._q = queue.Queue()
     rec._listening = False
     rec.level = 0.0
+    rec._idle_rms = collections.deque(maxlen=100)
+    rec.noise_floor = 0.0
+    rec.gate = rec.min_rms
     return rec
 
 
@@ -88,3 +92,41 @@ def test_hold_mode_keeps_pauses_and_quiet_speech(speech):
     utt = run(make_recorder(), audio, hold=hold, stop=stop, release=True)
     assert utt is not None and utt.manual_stop
     assert len(utt.audio) == len(audio) // FRAME * FRAME
+
+
+def fan(seconds: float, rms: float, seed: int = 0) -> np.ndarray:
+    """Steady fan-like noise: white + low rumble + blade hum."""
+    rng = np.random.default_rng(seed)
+    n = int(SAMPLE_RATE * seconds)
+    white = rng.normal(0, 1, n)
+    rumble = np.cumsum(white)
+    rumble -= np.convolve(rumble, np.ones(400) / 400, mode="same")
+    t = np.arange(n) / SAMPLE_RATE
+    hum = np.sin(2 * np.pi * 120 * t) + 0.5 * np.sin(2 * np.pi * 240 * t)
+    x = 0.6 * white / white.std() + 0.6 * rumble / rumble.std() + 0.4 * hum / hum.std()
+    return (x / x.std() * rms * 32768).astype(np.float32)
+
+
+def test_loud_fan_does_not_keep_tap_mode_open(speech):
+    """webrtcvad calls a loud fan speech; the measured room level keeps the question's end."""
+    level = 0.04
+    rec = make_recorder()
+    idle = fan(2.0, level, seed=3).astype(np.int16)
+    for i in range(0, len(idle) - FRAME + 1, FRAME):  # what the stream sees before the pedal
+        rec._idle_rms.append(float(np.sqrt(np.mean((idle[i:i + FRAME] / 32768) ** 2))))
+    voice = speech.astype(np.float32) * (0.13 / (np.sqrt(np.mean((speech / 32768) ** 2)) + 1e-9))  # desk-mic level
+    bg = fan(0.5 + len(voice) / SAMPLE_RATE + 6.0, level, seed=1)
+    s0 = int(0.5 * SAMPLE_RATE)
+    bg[s0:s0 + len(voice)] += voice
+    utt = run(rec, np.clip(bg, -32768, 32767).astype(np.int16))
+    assert rec.gate > rec.min_rms
+    assert utt is not None
+    assert len(utt.audio) / SAMPLE_RATE <= len(voice) / SAMPLE_RATE + 1.5
+
+
+def test_quiet_room_keeps_the_fixed_threshold(speech):
+    rec = make_recorder()
+    for _ in range(50):
+        rec._idle_rms.append(0.0004)
+    utt = run(rec, np.concatenate([silence(0.5), speech, silence(1.5)]))
+    assert rec.gate == rec.min_rms and utt is not None

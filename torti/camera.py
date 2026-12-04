@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 _BACKENDS = {"dshow": cv2.CAP_DSHOW, "msmf": cv2.CAP_MSMF, "any": cv2.CAP_ANY}
+ROTATIONS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 
 
 def _com_init() -> None:
@@ -64,6 +65,7 @@ class Camera:
         self._forced = index is not None
         self._on_change = on_change
         self.reconnects = 0
+        self.rotate = 0  # degrees clockwise (0/90/180/270): the camera may look at the desk from the far side
         self._cap: cv2.VideoCapture | None = None
         self._frame: np.ndarray | None = None
         self._frame_time = 0.0
@@ -137,6 +139,9 @@ class Camera:
                 continue
             ok, frame = cap.read()
             if ok:
+                turn = ROTATIONS.get(self.rotate)
+                if turn is not None:  # ~1 ms at 1080p
+                    frame = cv2.rotate(frame, turn)
                 failing_since = None
                 with self._lock:
                     self._frame, self._frame_time = frame, time.monotonic()

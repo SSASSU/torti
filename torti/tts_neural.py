@@ -3,8 +3,8 @@
 Same interface as ``SapiTts`` so the engine can swap them. Sentences are sent to the worker as
 they arrive and synthesized in order; the player speaks one while the next is being made.
 ``stop()`` (barge-in) cuts playback within one audio block and drops sentences not made yet.
-The worker runs at about 1.1x real time on an RTX 4070 SUPER, so a long first sentence is split
-at a comma to start talking sooner.
+The worker makes a sentence in about 0.4x its length on an RTX 4070 SUPER (CUDA graphs, tts_fast;
+1.1x before), and a long first sentence is still split at a comma to start talking sooner.
 """
 
 from __future__ import annotations
@@ -34,10 +34,10 @@ def available() -> bool:
 
 
 class NeuralTts:
-    voice_name = "Chatterbox 한국어 (남성)"
-
-    def __init__(self, device: int | None = None) -> None:
+    def __init__(self, device: int | None = None, voice: str | None = None, voice_label: str = "") -> None:
+        """``voice``: reference wav for the timbre (voices.py); None = Chatterbox's built-in male voice."""
         self.device = device
+        self.voice_name = f"Chatterbox 한국어 ({voice_label or ('여성' if voice else '남성')})"
         self.rate = 0  # SAPI-style -10..10 around the mood's base rate; maps to playback speed
         self.base_rate = 0
         self.exaggeration = 0.5
@@ -56,8 +56,9 @@ class NeuralTts:
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        args = [str(WORKER_PYTHON), "-m", "torti.tts_worker"] + (["--voice", str(voice)] if voice else [])
         self._proc = subprocess.Popen(
-            [str(WORKER_PYTHON), "-m", "torti.tts_worker"], cwd=str(ROOT), env=env,
+            args, cwd=str(ROOT), env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=flags)
         threading.Thread(target=self._read, daemon=True, name="tts-neural-read").start()
         threading.Thread(target=self._play_loop, daemon=True, name="tts-neural-play").start()
@@ -87,6 +88,9 @@ class NeuralTts:
                 self.sr, self.load_s = msg["sr"], msg.get("load_s")
                 self._ready.set()
                 continue
+            if "voice" in msg:
+                self.voice_error = None if msg.get("ok") else msg.get("error", "목소리 바꾸기 실패")
+                continue
             with self._cv:
                 if msg.get("id") in self._order:
                     if "pcm" in msg:
@@ -114,6 +118,11 @@ class NeuralTts:
         self._first_in_turn = False
         for part in parts:
             self._send(part)
+
+    def set_voice(self, voice: str | None, label: str) -> None:
+        """Change the voice; sentences already sent keep the old one (~2 s, then new sentences)."""
+        self.voice_name = f"Chatterbox 한국어 ({label})"
+        self._write({"voice": str(voice) if voice else ""})
 
     def _send(self, text: str) -> None:
         with self._cv:

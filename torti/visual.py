@@ -46,6 +46,7 @@ POINTING_RULES = """\
 _TAG = re.compile(r"<표시\b([^>]*)/?>")
 _ZOOM_TAG = re.compile(r"<확대\b([^>]*)/?>")  # the voice model asks for a closer look
 _WORK_TAG = re.compile(r"<작업\b([^>]*)/?>")  # the voice model hands work to the worker (worker.py)
+_PHOTO_TAG = re.compile(r"<사진\b([^>]*)/?>")  # the voice model got no photo but needs to see the desk
 _ATTR = re.compile(r'(\w+)\s*=\s*"([^"]*)"')
 
 
@@ -131,6 +132,7 @@ class TagFilter:
         self.marks: list[Mark] = []
         self.zoom_target: str | None = None
         self.work_order: str | None = None
+        self.photo_request = False
         self.max_hold = max_hold
 
     def _take(self, chunk: str) -> bool:
@@ -149,6 +151,9 @@ class TagFilter:
         m = _ZOOM_TAG.fullmatch(chunk.strip())
         if m:
             self.zoom_target = dict(_ATTR.findall(m.group(1))).get("대상", "").strip()
+            return True
+        if _PHOTO_TAG.fullmatch(chunk.strip()):
+            self.photo_request = True
             return True
         return False
 
@@ -176,7 +181,7 @@ class TagFilter:
 
     def flush(self) -> str:
         rest, self._buf = self._buf, ""
-        for regex in (_TAG, _ZOOM_TAG, _WORK_TAG):
+        for regex in (_TAG, _ZOOM_TAG, _WORK_TAG, _PHOTO_TAG):
             for m in regex.finditer(rest):
                 self._take(m.group(0))
             rest = regex.sub("", rest)

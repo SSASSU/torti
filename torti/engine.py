@@ -24,7 +24,7 @@ from .closeup import Inspector, Zoom, average_still, for_model, needs_close_look
 from .claude_cli import BILLING_ENV_VARS, ClaudeCli, check_cli
 from .config import Settings
 from .history import History
-from .intent import match_command, match_note, match_zoom, needs_image
+from .intent import match_approval, match_command, match_note, match_zoom, needs_image
 from .paths import data_dir, history_dir, workspace_dir
 from .project import Project, gh_available, load_state, save_state
 from .prompts import build_system_prompt
@@ -32,10 +32,10 @@ from .sessions import SessionInfo, default_projects_dir, find_session, recent_ex
 from .sounds import Earcons
 from .speech_text import SentenceSplitter, speakable, times_ko
 from .stt import DEFAULT_PROMPT, WhisperStt
-from . import tts_neural
+from . import tts_neural, voices
 from .tts import SapiTts
 from .visual import Pointer, TagFilter, wants_pointing
-from .worker import Worker
+from .worker import DEFAULT_COMMANDS, Worker, is_dangerous
 
 LOADING, IDLE, LISTENING, TRANSCRIBING, THINKING, SPEAKING = (
     "LOADING", "IDLE", "LISTENING", "TRANSCRIBING", "THINKING", "SPEAKING")
@@ -77,6 +77,7 @@ class Engine:
         self.inspector: Inspector | None = None  # close-ups (closeup.py), fast model
         self.worker: Worker | None = None  # does file edits / builds in the project folder (worker.py)
         self._say_when_idle: list[str] = []  # worker results that arrive while a turn is running
+        self.approval_asked_at = 0.0  # when Torti last asked "실행할까요?" about refused worker commands
         self.reference: dict | None = None  # {"path", "jpeg", "size"} shown instead of the camera
         self.zoom = Zoom()  # what part of the camera frame is shown, sent and pointed at
         self.last_marks: tuple[float, list[tuple[float, float, float, float]]] | None = None  # full-frame boxes
@@ -121,7 +122,8 @@ class Engine:
         neural = None
         if self.s.tts_engine == "chatterbox":
             if tts_neural.available():  # loads ~25 s in its own process, alongside the rest below
-                neural = tts_neural.NeuralTts(find_device(self.s.speaker, "output"))
+                ref, label = self._voice_reference(self.s.tts_voice)
+                neural = tts_neural.NeuralTts(find_device(self.s.speaker, "output"), voice=ref, voice_label=label)
             else:
                 self.log("신경망 TTS 환경(.venv-tts)이 없어 Windows 음성을 씁니다")
 
@@ -136,6 +138,7 @@ class Engine:
         if open_camera or (open_camera is None and self.s.image != "never"):
             # Keeps trying in the background: a camera plugged in (or replugged) later just works.
             cam = Camera(self.s.camera, on_change=self.log)
+            cam.rotate = self.s.camera_rotate
             self.camera = cam
             if not cam.open():
                 self.log(f"카메라 아직 없음 ({self.s.camera or '실제 카메라'}) - 연결되면 바로 씁니다")
@@ -194,7 +197,8 @@ class Engine:
         if self.worker:
             self.worker.close()
         state = load_state(project.root) if project else {}
-        self.worker = Worker(project, self._work_event, model=self.s.worker_model, commands=self.s.worker_commands,
+        commands = list(self.s.worker_commands or DEFAULT_COMMANDS) + list(state.get("worker_allow", []))
+        self.worker = Worker(project, self._work_event, model=self.s.worker_model, commands=commands,
                              push=self.s.worker_push,
                              resume=state.get("worker_session") if state.get("worker_session") and
                              find_session(project.root, state["worker_session"]) else None) if project else None
@@ -466,7 +470,9 @@ class Engine:
             stt = self.stt.transcribe(utt.audio)
             tm["stt_done"] = time.perf_counter()
             self.log(f"STT {round(stt.seconds * 1000)}ms ({len(utt.audio) / 16000:.1f}s 음성, "
-                     f"{'누름' if utt.manual_stop else '자동'} 종료, peak rms {utt.peak_rms:.3f}, {wav}): {stt.text!r}")
+                     f"{'누름' if utt.manual_stop else '자동'} 종료, peak rms {utt.peak_rms:.3f}"
+                     + (f", 주변 소음 {self.rec.noise_floor:.3f} → 말소리 기준 {self.rec.gate:.3f}"
+                        if self.rec.gate > self.rec.min_rms else "") + f", {wav}): {stt.text!r}")
             if self.cancel.is_set():
                 return
             if not stt.text:
@@ -530,6 +536,12 @@ class Engine:
         if zoom:
             self.zoom_command(*zoom, text=text)
             return
+        if self.worker and self.worker.pending:
+            reply = match_approval(text, time.monotonic() - self.approval_asked_at < 120)
+            if reply:
+                self.emit("command", {"cmd": f"approve_{reply}", "text": text})
+                self.tts.say(self.reject_work() if reply == "no" else self.approve_work(always=reply == "always"))
+                return
         cmd = match_command(text)
         if cmd:
             self.run_command(cmd, text)
@@ -572,6 +584,22 @@ class Engine:
             ask = f"{note}\n{ask}"
         tm["sent"] = time.perf_counter()
         answer, result, tags = self._stream(ask, images, tm, speak)
+        if (tags.photo_request and not jpeg and not self.cancel.is_set() and result and result.ok):
+            # The words didn't look like a camera question but the model needs to see (<사진 요청/>).
+            frames = self.camera.recent_frames() if self.camera else []
+            if frames:
+                jpeg = self._photo(frames)
+                size, source = jpeg_size(jpeg), "사진"
+                self.last_photo_at = time.monotonic()
+                image_name = self.project.save_capture(jpeg) if self.project else self.history.save_image(turn_id, jpeg)
+                self.log("사진 요청: 지금 화면을 붙여 다시 물음")
+                ask = f"[요청한 지금 카메라 사진이다. 이 사진으로 답하고 사진 요청 태그는 다시 쓰지 않는다]\n{text}"
+            else:
+                ask = (f"[사진 없음: {self._no_photo_reason(frames)} 이유와 방법을 한 문장으로 알려 준다. "
+                       f"사진 요청 태그는 다시 쓰지 않는다]\n{text}")
+            more, result, tags = self._stream(ask, jpeg, tm, speak)
+            answer = f"{answer} {more}".strip()
+            images = jpeg
         if tags.work_order and not self.cancel.is_set():
             self._hand_off(tags.work_order)
         if not self.cancel.is_set() and tags.zoom_target is not None and result and result.ok:
@@ -666,6 +694,49 @@ class Engine:
             self.log(f"사진: {self.zoom.factor:.1f}배 확대, {img.shape[1]}x{img.shape[0]} 원본 화소, {n}장 평균")
             return for_model(img, self.s.long_edge)
         return encode_jpeg(img, self.s.long_edge)
+
+    def _voice_reference(self, voice: str) -> tuple[str | None, str]:
+        """(reference wav or None for the built-in voice, label) for a ``tts_voice`` setting."""
+        try:
+            ref = voices.reference_path(voice)
+        except Exception as e:  # noqa: BLE001 - e.g. no Korean Windows voice to make the reference from
+            self.log(f"여성 목소리 참고 음성을 만들지 못해 기본 목소리를 씁니다: {e}")
+            return None, "남성"
+        return (str(ref), "여성" if voice == "female" else Path(voice).stem) if ref else (None, "남성")
+
+    def set_voice(self, voice: str) -> str:
+        """Change Torti's voice now ("female" / "male" / wav path) and remember it."""
+        if not hasattr(self.tts, "set_voice"):
+            return "지금 쓰는 Windows 음성은 바꿀 수 없어요."
+        ref, label = self._voice_reference(voice)
+        self.s.tts_voice = voice if ref or voice == "male" else "male"
+        try:
+            self.s.save()
+        except OSError:
+            pass
+        self.tts.set_voice(ref, label)
+        self.log(f"목소리: {label}")
+        self.emit("voice", {"voice": self.s.tts_voice, "label": label})
+        return f"{label} 목소리로 바꿨어요."
+
+    def rotate_camera(self, degrees: int | None = None) -> int:
+        """Turn the picture; None flips it (180), for a camera that looks at the desk from across.
+        Applied at capture, so the preview, photos, zoom and pointing marks all follow."""
+        new = (self.s.camera_rotate + 180) % 360 if degrees is None else degrees % 360
+        self.s.camera_rotate = new
+        if self.camera is not None:
+            self.camera.rotate = new
+        self.last_marks = None  # boxes on the old picture
+        if self.zoom.active:
+            self.zoom.reset()
+            self.zoom_changed("화면 회전")
+        try:
+            self.s.save()
+        except OSError:
+            pass
+        self.log(f"화면 회전: {new}도")
+        self.emit("rotate", {"degrees": new})
+        return new
 
     def zoom_changed(self, why: str) -> None:
         self.log(f"확대 {self.zoom.factor:.1f}배 ({why})" if self.zoom.active else f"전체 화면 ({why})")
@@ -800,10 +871,50 @@ class Engine:
             text = ("작업을 멈췄어요. " if data["stopped"] else "작업 끝났어요. ") + " ".join(sentences[:3])
             if data["pushed"]:
                 text += " GitHub에도 올렸어요."
+            pending = data.get("pending") or []
+            if pending:
+                text += " " + self._approval_question(pending)
+                self.approval_asked_at = time.monotonic()
             if self.state == IDLE:
                 self.tts.say(text)
             else:
                 self._say_when_idle.append(text)
+
+    @staticmethod
+    def _approval_question(pending: list[dict]) -> str:
+        first = pending[0]["command"]
+        spoken = first if len(first) <= 60 else first[:60] + " 하는 명령"
+        more = f" 외 {len(pending) - 1}개" if len(pending) > 1 else ""
+        if any(p["dangerous"] for p in pending):
+            return (f"허락이 필요한 명령이 있어요. {spoken}{more}. 지우거나 되돌리기 어려운 명령이라 "
+                    "화면 작업 탭에서 확인해 주세요.")
+        return f"허락이 필요한 명령이 있어요. {spoken}{more}. 실행할까요?"
+
+    def approve_work(self, always: bool = False, by_voice: bool = True) -> str:
+        """Yes to the worker's refused commands: run them (``always``: allow their prefix in this project)."""
+        w = self.worker
+        if not w or not w.pending:
+            return "허락할 명령이 없어요."
+        if by_voice and any(is_dangerous(c) for c in w.pending):
+            return "지우거나 되돌리기 어려운 명령이라 말로는 허락할 수 없어요. 화면 작업 탭에서 눌러 주세요."
+        commands = list(w.pending)
+        status, prefixes = w.approve(always=always)
+        if status == "busy":
+            return "작업자가 일하는 중이에요. 끝나고 다시 말해 주세요."
+        if prefixes and self.project:
+            known = list(load_state(self.project.root).get("worker_allow", []))
+            save_state(self.project.root, worker_allow=known + [p for p in prefixes if p not in known])
+        self.log(f"작업자 명령 허락 ({'항상' if always else '이번만'}, {'음성' if by_voice else '화면'}): "
+                 + "; ".join(commands) + (f" / 앞으로 허용: {', '.join(prefixes)}" if prefixes else ""))
+        self.emit("work", {"phase": "approved", "commands": commands, "always": prefixes})
+        return "앞으로 이런 명령은 묻지 않고 실행할게요." if always else "실행할게요."
+
+    def reject_work(self) -> str:
+        if self.worker and self.worker.reject():
+            self.log("작업자 명령 허락 안 함")
+            self.emit("work", {"phase": "rejected"})
+            return "실행하지 않을게요."
+        return "허락할 명령이 없어요."
 
     def run_command(self, cmd: str, text: str) -> None:
         self.log(f"음성 명령: {cmd} ({text!r})")
@@ -828,6 +939,11 @@ class Engine:
             self.tts.say("작업 멈출게요." if self.worker and self.worker.stop() else "진행 중인 작업이 없어요.")
         elif cmd == "work_undo":
             self.tts.say(self.worker.undo().message if self.worker else "되돌릴 작업이 없어요.")
+        elif cmd in ("voice_female", "voice_male"):
+            self.tts.say(self.set_voice("female" if cmd == "voice_female" else "male"))
+        elif cmd == "rotate":
+            deg = self.rotate_camera()
+            self.tts.say("화면을 뒤집었어요." if deg else "화면을 원래대로 돌렸어요.")
         elif cmd == "reanalyze":
             self.tts.say("작업을 다시 살펴볼게요.")
             self.reanalyze()

@@ -17,6 +17,9 @@ _COMMANDS = {  # checked in order: the worker commands come before "stop"/"cance
     "faster": ("빠르게", "빨리말해"),
     "sync": ("저장해", "올려줘", "푸시해", "깃허브에올려", "동기화"),
     "reanalyze": ("다시분석", "새로분석", "작업다시봐", "프로젝트다시봐", "다시살펴"),
+    "voice_female": ("여자목소리", "여성목소리", "여자로바꿔", "여자목소리로"),
+    "voice_male": ("남자목소리", "남성목소리", "남자로바꿔", "남자목소리로"),
+    "rotate": ("화면뒤집", "화면돌려", "화면회전", "화면거꾸로", "카메라뒤집", "카메라돌려", "거꾸로보여"),
 }
 
 # VC-07: "기록해 둬, R3는 4.7킬로로 바꿨어" -> note text
@@ -31,6 +34,31 @@ _MAX_EXTRA = 5  # characters allowed around the keyword ("다시 말해줘", "�
 
 def _compact(text: str) -> str:
     return re.sub(r"[^0-9A-Za-z가-힣]", "", text)
+
+
+_APPROVE_ALWAYS = ("항상허용", "항상허락", "항상실행", "계속허용", "앞으로허용", "앞으로도허용", "늘허용")
+_REJECT = ("하지마", "안돼", "거절", "아니", "놔둬", "됐어", "말아", "취소", "실행하지마", "그만")
+_APPROVE = ("실행해", "승인", "허락", "허용", "해도돼", "돌려도돼", "진행해", "돌려줘", "실행시켜")
+_YES = ("응", "어", "네", "예", "그래", "좋아", "오케이", "ㅇㅇ", "해줘", "해", "고고", "콜", "웅", "넵", "넹")
+
+
+def match_approval(text: str, just_asked: bool) -> str | None:
+    """Answer to "실행할까요?" about a command the worker was refused: "always" | "once" | "no".
+    A bare "응"/"네" counts only right after Torti asked (``just_asked``)."""
+    if "?" in text:
+        return None
+    t = _compact(text)
+    if not t or len(t) > 14:
+        return None
+    if any(w in t for w in _APPROVE_ALWAYS):
+        return "always"
+    if any(w in t for w in _REJECT):
+        return "no"
+    if any(w in t for w in _APPROVE):
+        return "once"
+    if just_asked and (t in _YES or any(t.startswith(y) and len(t) <= len(y) + 3 for y in ("응", "네", "그래", "좋아"))):
+        return "once"
+    return None
 
 
 def match_command(text: str) -> str | None:
@@ -48,7 +76,9 @@ def match_command(text: str) -> str | None:
 _DEICTIC = re.compile(
     r"(^|\s)(이|저|그)\s|이거|이게|이건|이것|요거|저거|그거|여기|거기|방금|지금|보여|봐|보이|어때|어떠|어떻|괜찮|"
     r"맞아|맞나|맞지|상태|색띠|각인|몇 ?옴|납땜한|붙인|꽂은|위치|어디|자리|짚어|표시|무슨 부품|뭐야|"
-    r"읽어|읽혀|읽을|글씨|글자|적혀|써 ?있|모델명|품번|보드|기판|칩|핀"  # reading print on parts needs the photo
+    r"읽어|읽혀|읽을|글씨|글자|적혀|써 ?있|모델명|품번|보드|기판|칩|핀|"  # reading print on parts needs the photo
+    r"뭐 ?있|뭐가 ?있|뭐 ?보|무엇이 ?있|책상|앞에|눈앞|화면|카메라|영상|생겼|모양|놓여|놓인|올려|올린|"
+    r"어떤 ?게|어떤 ?거|몇 ?개|무슨 ?색|색깔"  # "책상 위에 뭐 있어?": asking what is there
 )
 
 

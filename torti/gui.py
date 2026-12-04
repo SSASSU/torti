@@ -684,6 +684,11 @@ class MainWindow(QMainWindow):
             b.setToolTip(tip)
             b.setFixedWidth(38)
             row.addWidget(b)
+        self.btn_rotate = QPushButton("⟳", clicked=self._rotate_view, objectName="Key")
+        self.btn_rotate.setToolTip("화면 돌리기 (누를 때마다 90도). 카메라가 맞은편에서 보면 두 번 = 180도\n"
+                                   "말로도 됩니다: \"화면 뒤집어\"")
+        self.btn_rotate.setFixedWidth(38)
+        row.addWidget(self.btn_rotate)
         row.addSpacing(10)
         self.btn_ref = QPushButton("자료 띄우기", clicked=self._open_reference)
         self.btn_ref.setToolTip("회로도·핀배치·도면 이미지를 띄우면 질문과 위치 표시가 그 자료 기준으로 바뀝니다")
@@ -776,6 +781,14 @@ class MainWindow(QMainWindow):
         self.btn_work_stop = QPushButton("작업 멈춤", clicked=lambda: self._bg(self.engine.run_command, "work_stop", "버튼"))
         self.btn_work_undo = QPushButton("되돌리기", clicked=lambda: self._bg(self.engine.run_command, "work_undo", "버튼"))
         self.btn_work_undo.setToolTip("작업자의 마지막 커밋을 되돌리는 커밋을 만들고 GitHub에도 올립니다")
+        self.btn_approve = QPushButton("허용하고 실행", clicked=lambda: self._bg(self._approve, False))
+        self.btn_approve.setToolTip("작업자가 허용 목록에 없어 못 돌린 명령을 이번만 실행합니다. 말로는 \"응\", \"실행해\"")
+        self.btn_approve_always = QPushButton("항상 허용", clicked=lambda: self._bg(self._approve, True))
+        self.btn_approve_always.setToolTip("이 프로젝트에서는 앞으로 같은 종류의 명령을 묻지 않고 실행합니다")
+        self.btn_reject = QPushButton("거절", clicked=lambda: self._bg(lambda: self.engine.tts.say(self.engine.reject_work())))
+        for b in (self.btn_approve, self.btn_approve_always, self.btn_reject):
+            b.hide()
+            wrow.addWidget(b)
         wrow.addWidget(self.btn_work_stop)
         wrow.addWidget(self.btn_work_undo)
         wv.addLayout(wrow)
@@ -821,8 +834,10 @@ class MainWindow(QMainWindow):
         s = self.settings
         rows = [
             ("트리거", f"{s.hotkey.upper()} (탭: 자동 종료 / 0.4초 이상 누르면 뗄 때 종료)"),
+            ("목소리", {"female": "여성 (Heami 음색)", "male": "남성 (기본)"}.get(s.tts_voice, s.tts_voice)
+             + " · 말로 \"남자 목소리로 바꿔\" / \"여자 목소리로 바꿔\""),
             ("마이크", s.mic or "시스템 기본"), ("스피커", s.speaker or "시스템 기본"),
-            ("카메라", s.camera or "자동 (가상 카메라 제외)"),
+            ("카메라", (s.camera or "자동 (가상 카메라 제외)") + (f" · 회전 {s.camera_rotate}도" if s.camera_rotate else "")),
             ("대화 모델", f"{s.model} · effort {s.effort}"),
             ("작업 분석 / 위치 표시 모델", f"{s.brief_model} / {s.pointer_model}"),
             ("음성 인식", f"{s.stt_model} · beam {s.beam}"),
@@ -1054,6 +1069,9 @@ class MainWindow(QMainWindow):
             self.engine.zoom.reset()
             self.engine.zoom_changed("전체 화면")
 
+    def _rotate_view(self) -> None:
+        self.engine.rotate_camera(self.settings.camera_rotate + 90)
+
     def _zoom_step(self, mult: float) -> None:
         if self._zoomable():
             self.engine.zoom.zoom_at(self.engine.zoom.factor * mult)
@@ -1170,6 +1188,10 @@ class MainWindow(QMainWindow):
         elif kind == "command":
             self.entries.append({"role": "cmd", "text": f"{data['cmd']} · {data['text']}", "meta": "명령"})
             self._render_chat()
+        elif kind == "voice":
+            self.statusBar().showMessage(f"목소리: {data['label']} (다음에 켤 때도 유지)", 5000)
+        elif kind == "rotate":
+            self.statusBar().showMessage(f"화면 회전 {data['degrees']}도 (다음에 켤 때도 유지)", 5000)
         elif kind == "zoom":  # voice zoom or self-zoom: show the live, zoomed view
             self.visual = None
             self._caption(None)
@@ -1228,11 +1250,20 @@ class MainWindow(QMainWindow):
         self.tray.setIcon(make_icon(color))
         self.tray.setToolTip(f"Torti · {label}")
 
+    def _approve(self, always: bool) -> None:
+        self.engine.tts.say(self.engine.approve_work(always=always, by_voice=False))
+
+    def _show_approval(self, pending: list[dict]) -> None:
+        for b in (self.btn_approve, self.btn_approve_always, self.btn_reject):
+            b.setVisible(bool(pending))
+        self.btn_approve_always.setVisible(bool(pending) and not any(p["dangerous"] for p in pending))
+
     def _on_work(self, d: dict) -> None:
         """Worker progress (worker.py) -> 작업 tab, top chip, a line in the conversation."""
         phase = d.get("phase")
         icon = {"edit": "✎", "run": "$", "read": "·", "web": "⌕"}
         if phase == "start":
+            self._show_approval([])
             self.work_view.clear()
             self.work_view.append(f"<p><span style='color:{C['accent']}'>▶ 지시</span>  {html.escape(d['instruction'])}</p>")
             self.work_chip.setText(dot_text(C["amber"], "작업 중"))
@@ -1268,7 +1299,26 @@ class MainWindow(QMainWindow):
             self.work_status.setText(f"{head} · {git}")
             self.tabs.setTabText(1, "작업")
             self.entries.append({"role": "cmd", "text": git, "meta": f"작업 {head}"})
+            pending = d.get("pending") or []
+            for p in pending:
+                warn = " · 지우거나 되돌리기 어려운 명령" if p["dangerous"] else ""
+                self.work_view.append(f"<span style='color:{C['amber']}'>? 허락 기다림{warn}:</span> "
+                                      f"<code>{html.escape(p['command'])}</code>")
+            if pending:
+                self.work_status.setText("허락 기다림 · 아래 버튼이나 \"응\" / \"하지 마\"")
+                self.tabs.setTabText(1, "작업 ?")
+            self._show_approval(pending)
             self._render_chat()
+        elif phase == "approved":
+            self.work_view.append(f"<span style='color:{C['mint']}'>✓ 허락함</span> "
+                                  + html.escape("; ".join(d["commands"]))
+                                  + (f" · 앞으로 허용: {html.escape(', '.join(d['always']))}" if d["always"] else ""))
+            self._show_approval([])
+        elif phase == "rejected":
+            self.work_view.append(f"<span style='color:{C['dim']}'>✗ 실행 안 함</span>")
+            self.work_status.setText("대기")
+            self.tabs.setTabText(1, "작업")
+            self._show_approval([])
         elif phase == "undone":
             self.work_view.append(f"<p><span style='color:{C['amber']}'>↶ 되돌림</span> 커밋 {d['commit']}"
                                   f"{' · GitHub에 올림' if d['pushed'] else ''}</p>")

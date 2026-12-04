@@ -92,10 +92,13 @@ class ClaudeCli:
         allowed: list[str] | None = None,
         append_system: bool = False,
         env: dict[str, str] | None = None,
+        low_priority: bool = False,
     ) -> None:
         """``tools``: tools the model has; ``allowed``: pre-approved ones (default: all of ``tools``),
         e.g. ``Bash(pio run:*)`` patterns - anything else that would ask is denied. ``append_system``:
-        add to Claude Code's own system prompt instead of replacing it (for the coding worker)."""
+        add to Claude Code's own system prompt instead of replacing it (for the coding worker).
+        ``low_priority``: below-normal CPU priority, inherited by the builds and tests it runs, so
+        they never starve the voice (Windows)."""
         self.exe = find_cli(exe) or exe
         self.system_prompt = system_prompt
         self.model = model
@@ -105,6 +108,7 @@ class ClaudeCli:
         self.allowed = allowed
         self.append_system = append_system
         self.env = dict(env or {})  # extra environment for the CLI and the commands it runs
+        self.low_priority = low_priority
         self.extra_args = list(extra_args or [])
         self.session_id: str | None = None
         self.model_resolved: str | None = None
@@ -155,6 +159,8 @@ class ClaudeCli:
         self._events = queue.Queue()
         self._idle.set()
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        if self.low_priority and os.name == "nt":
+            flags |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
         self._proc = subprocess.Popen(
             self.command(resume),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
