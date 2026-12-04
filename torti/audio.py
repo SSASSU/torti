@@ -66,6 +66,7 @@ class Recorder:
         self._idle_rms: collections.deque[float] = collections.deque(maxlen=int(NOISE_WINDOW_S / FRAME_S))
         self.noise_floor = 0.0  # room level measured before the last listen()
         self.gate = min_rms  # RMS a frame needed to count as speech in the last listen()
+        self._tap: queue.Queue[np.ndarray] | None = None  # idle audio for the wake word (wake.py)
         self._stream = sd.InputStream(
             samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=FRAME,
             device=device, callback=self._callback,
@@ -80,6 +81,20 @@ class Recorder:
             self._q.put(mono.copy())
         else:
             self._idle_rms.append(self.level)
+            tap = self._tap
+            if tap is not None:
+                try:
+                    tap.put_nowait(mono.copy())
+                except queue.Full:  # its reader stalled: drop rather than grow without end
+                    pass
+
+    def tap(self, max_s: float = 20.0) -> queue.Queue[np.ndarray]:
+        """Frames heard while no listen() runs, for the wake word listener. One tap at a time."""
+        self._tap = queue.Queue(maxsize=int(max_s / FRAME_S))
+        return self._tap
+
+    def untap(self) -> None:
+        self._tap = None
 
     def speech_gate(self) -> float:
         """RMS a frame must reach to count as speech, from the room level just before listening."""

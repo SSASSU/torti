@@ -17,7 +17,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Callable
 
-from .audio import Recorder, find_device
+from .audio import Recorder, Utterance, find_device
 from .brief import Brief, analyze, load_cached
 from .camera import Camera, encode_jpeg, jpeg_size, read_image
 from .closeup import Inspector, Zoom, average_still, for_model, needs_close_look
@@ -35,6 +35,7 @@ from .stt import DEFAULT_PROMPT, WhisperStt
 from . import tts_neural, voices
 from .tts import SapiTts
 from .visual import Pointer, TagFilter, wants_pointing
+from .wake import WakeListener, strip_wake
 from .worker import DEFAULT_COMMANDS, Worker, is_dangerous
 
 LOADING, IDLE, LISTENING, TRANSCRIBING, THINKING, SPEAKING = (
@@ -61,7 +62,7 @@ class Engine:
         self.s = settings
         self.emit: Emit = emit or (lambda kind, data: None)
         self.state = LOADING
-        self.triggers: queue.Queue[tuple[str, float]] = queue.Queue()
+        self.triggers: queue.Queue[tuple[str, object]] = queue.Queue()  # ("down"/"up", time) or ("wake", …)
         self.cancel = threading.Event()
         self.stop_listen = threading.Event()
         self.holding = threading.Event()  # trigger key/pedal/button is physically down
@@ -83,6 +84,7 @@ class Engine:
         self.last_marks: tuple[float, list[tuple[float, float, float, float]]] | None = None  # full-frame boxes
         self.last_photo_at = 0.0  # when the camera photo was last sent (short follow-ups get one too)
         self.session: SessionInfo | None = None  # a resumed Claude Code session, if any
+        self.wake: WakeListener | None = None  # listens for "토르티, …" while idle (settings.wake)
         self.sync_lock = threading.Lock()
         self._running = False
         self._hooked = False
@@ -344,6 +346,8 @@ class Engine:
             self._hooked = True
         self._running = True
         threading.Thread(target=self._dispatch, daemon=True, name="torti-dispatch").start()
+        if self.s.wake:
+            self.set_wake(True)
         greeting = self.brief.greeting if self.brief and self.brief.greeting else "토르티 준비됐어요."
         flag = data_dir() / "notice_shown"
         if not flag.exists():  # NFR-07, once
@@ -375,7 +379,11 @@ class Engine:
                 kind, t = self.triggers.get(timeout=0.2)
             except queue.Empty:
                 continue
-            if kind == "down":
+            if kind == "wake":  # through this queue so a pedal press at the same moment cannot race it
+                utt, bare = t
+                if self.turn is None or not self.turn.is_alive():
+                    self._start_turn(self.run_turn, utt.speech_start, utt, bare)
+            elif kind == "down":
                 self.holding.set()
                 self.down_at = t
                 self._on_trigger(t)
@@ -390,6 +398,43 @@ class Engine:
             self.cancel.set()
             self.tts.stop()
             self.turn.join(timeout=3)
+
+    # --------------------------------------------------------------- wake word
+    def set_wake(self, on: bool) -> bool:
+        """Listen for "토르티, …" alongside the pedal and F1 (FR-04, FR-04a). Before load() this only
+        remembers the choice; start() begins listening."""
+        self.s.wake = on
+        if on and self.wake is None and self._running and hasattr(self, "rec") and hasattr(self, "stt"):
+            self.wake = WakeListener(
+                self.rec, lambda audio, prompt: self.stt.transcribe(audio, prompt=prompt, raw=True),
+                on_wake=self._on_wake, paused=self._wake_paused, on_call=self._on_call,
+                on_drop=self._on_call_dropped, log=self.log, vad_level=self.s.vad,
+                end_silence_ms=self.s.end_silence_ms)
+            self.wake.start()
+            self.log("호출어 켬: \"토르티, …\"로 시작하는 말만 듣습니다 (다른 말은 저장·전송 안 함)")
+        elif not on and self.wake is not None:
+            self.wake.stop()
+            self.wake = None
+            self.log("호출어 끔")
+        self.emit("wake", {"on": self.wake is not None})
+        return self.wake is not None
+
+    def _wake_paused(self) -> bool:
+        """The wake listener ignores the room while a turn runs, the pedal is down, or Torti makes a
+        sound: its own voice saying "토르티 준비됐어요" must not wake it."""
+        return (self.key_down or (self.turn is not None and self.turn.is_alive())
+                or self.tts.busy() or self.earcons.busy())
+
+    def _on_call(self) -> None:  # the name was heard; the question may still be going on
+        if self.state == IDLE:
+            self.set_state(LISTENING)
+
+    def _on_call_dropped(self) -> None:
+        if self.state == LISTENING and (self.turn is None or not self.turn.is_alive()):
+            self.set_state(IDLE)
+
+    def _on_wake(self, utt: Utterance, bare: bool) -> None:
+        self.triggers.put(("wake", (utt, bare)))
 
     def switch_project(self, **kwargs) -> Project | None:
         """Open another project from the UI. An answer in progress is cut off first: switching used
@@ -423,6 +468,8 @@ class Engine:
 
     def shutdown(self) -> None:
         self._running = False
+        if self.wake is not None:
+            self.wake.stop()
         if self._hooked:
             import keyboard
 
@@ -449,42 +496,60 @@ class Engine:
             self.earcons.close()
 
     # ------------------------------------------------------------------- turns
-    def run_turn(self, t_trigger: float) -> None:
-        """Voice turn: listen -> STT -> respond."""
+    def run_turn(self, t_trigger: float, wake: Utterance | None = None, bare: bool = False) -> None:
+        """Voice turn: listen -> STT -> respond. ``wake``: speech that began with Torti's name, already
+        recorded (wake.py); for the name alone (``bare``) Torti beeps and listens as after the pedal."""
         tm: dict[str, float | None] = {"trigger": t_trigger}
         try:
-            self.set_state(LISTENING)
-            self.earcons.play("listen")
-            tm["beep"] = time.perf_counter()
-            utt = self.rec.listen(
-                ignore_ms=self.earcons.duration_ms("listen") + 60,
-                end_silence_ms=self.s.end_silence_ms,
-                hold=self.holding, stop=self.stop_listen, cancel=self.cancel,
-            )
+            utt = None if bare else wake
             if utt is None:
-                if not self.cancel.is_set():
-                    self.log("(말소리 없음)")
-                    self.earcons.play("idle")
-                return
-            self.earcons.play("accept")
+                self.set_state(LISTENING)
+                self.earcons.play("listen")
+                tm["beep"] = time.perf_counter()
+                utt = self.rec.listen(
+                    ignore_ms=self.earcons.duration_ms("listen") + 60,
+                    end_silence_ms=self.s.end_silence_ms,
+                    hold=self.holding, stop=self.stop_listen, cancel=self.cancel,
+                )
+                if utt is None:
+                    if not self.cancel.is_set():
+                        self.log("(말소리 없음)")
+                        self.earcons.play("idle")
+                    return
+            if utt is not wake:  # the wake word's "got it" waits until STT confirms a question came with it
+                self.earcons.play("accept")
             shot = self.camera.recent_frames() if self.camera else []  # made into a photo only if sent
             tm.update(speech_start=utt.speech_start, speech_end=utt.speech_end, endpoint=utt.endpoint_at)
+            self.set_state(TRANSCRIBING)
+            if utt is wake:  # unfiltered: "토르티." is the name here, not the prompt echo it is after the pedal
+                stt = self.stt.transcribe(utt.audio, raw=True)
+                rest = strip_wake(stt.text)
+                if rest is None:  # the whole of it does not start with the name: not for Torti after all
+                    self.log("호출어 아님: 끝까지 들어 보니 이름으로 시작하지 않아 흘려들음 (저장 안 함)")
+                    return
             turn_id = self.history.next_id()
             wav = self.history.save_wav(turn_id, utt.audio)
-            self.set_state(TRANSCRIBING)
-            stt = self.stt.transcribe(utt.audio)
+            if utt is not wake:
+                stt = self.stt.transcribe(utt.audio)
             tm["stt_done"] = time.perf_counter()
             self.log(f"STT {round(stt.seconds * 1000)}ms ({len(utt.audio) / 16000:.1f}s 음성, "
-                     f"{'누름' if utt.manual_stop else '자동'} 종료, peak rms {utt.peak_rms:.3f}"
+                     f"{'호출어' if utt is wake else '누름' if utt.manual_stop else '자동'} 종료, "
+                     f"peak rms {utt.peak_rms:.3f}"
                      + (f", 주변 소음 {self.rec.noise_floor:.3f} → 말소리 기준 {self.rec.gate:.3f}"
                         if self.rec.gate > self.rec.min_rms else "") + f", {wav}): {stt.text!r}")
             if self.cancel.is_set():
                 return
-            if not stt.text:
+            text = stt.text
+            if utt is wake:
+                if rest == "":  # the name, then a pause: ask for the question
+                    return self.run_turn(time.perf_counter(), wake, bare=True)
+                text = rest
+                self.earcons.play("accept")
+            if not text:
                 self.earcons.play("idle")
                 return
-            self.emit("heard", {"text": stt.text, "source": "voice", "stt_ms": round(stt.seconds * 1000)})
-            self._respond(stt.text, shot, tm, turn_id, speak=True)
+            self.emit("heard", {"text": text, "source": "voice", "stt_ms": round(stt.seconds * 1000)})
+            self._respond(text, shot, tm, turn_id, speak=True)
         except Exception as e:  # noqa: BLE001 - never crash the loop (NFR-06)
             self._fail(e)
         finally:

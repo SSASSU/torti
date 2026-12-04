@@ -823,6 +823,13 @@ class MainWindow(QMainWindow):
         self.state_hint = QLabel("음성 인식 모델과 장치를 불러오는 중", objectName="Hint", wordWrap=True)
         sv.addWidget(self.state_text)
         sv.addWidget(self.state_hint)
+        self.wake_box = QCheckBox("호출어 \"토르티\"")
+        self.wake_box.setToolTip("켜면 \"토르티, 이거 뭐야?\"처럼 이름으로 시작하는 말을 페달 없이 질문으로 받습니다.\n"
+                                 "이름만 부르면 삑 소리 뒤에 질문을 들어요. 이름으로 시작하지 않는 말은\n"
+                                 "흘려듣고 저장하거나 보내지 않습니다. 실행 인자 --wake로도 켭니다.")
+        self.wake_box.setChecked(self.settings.wake)
+        self.wake_box.toggled.connect(self._toggle_wake)
+        sv.addWidget(self.wake_box)
         sv.addStretch(1)
         top.addLayout(sv, 1)
         rv.addLayout(top)
@@ -931,8 +938,12 @@ class MainWindow(QMainWindow):
     def _ui_ready(self, on: bool) -> None:
         for w in (self.btn_talk, self.btn_stop, self.btn_repeat, self.btn_newchat, self.btn_reanalyze,
                   self.btn_send, self.input, self.btn_session, self.btn_ref, self.btn_live, self.project_box,
-                  self.btn_new, self.btn_clone, self.btn_folder, self.btn_sync):
+                  self.btn_new, self.btn_clone, self.btn_folder, self.btn_sync, self.wake_box):
             w.setEnabled(on)
+
+    def _toggle_wake(self, on: bool) -> None:
+        self.engine.set_wake(on)
+        self.settings.save()
 
     def _settings_tab(self) -> QWidget:
         w = QWidget()
@@ -1276,6 +1287,12 @@ class MainWindow(QMainWindow):
             self.log_view.append(f"[{time.strftime('%H:%M:%S')}] {html.escape(data['text'])}")
         elif kind == "state":
             self._set_state(data["state"])
+        elif kind == "wake":
+            self.wake_box.blockSignals(True)
+            self.wake_box.setChecked(data["on"])
+            self.wake_box.blockSignals(False)
+            if self.orb.state == "IDLE":
+                self._set_state("IDLE")  # the hint says how to ask
         elif kind == "ready":
             self.ready = True
             self._ui_ready(True)
@@ -1415,7 +1432,9 @@ class MainWindow(QMainWindow):
         self.state_text.setText(label)
         self.state_text.setStyleSheet(f"color:{color};")
         hints = {
-            "IDLE": f"{self.settings.hotkey.upper()}나 페달을 누르고 말하세요. 말하기 어려우면 아래에 입력해도 됩니다.",
+            "IDLE": (f"\"토르티, …\" 하고 말하거나 {self.settings.hotkey.upper()}·페달을 누르세요."
+                     if self.wake_box.isChecked() else
+                     f"{self.settings.hotkey.upper()}나 페달을 누르고 말하세요. 말하기 어려우면 아래에 입력해도 됩니다."),
             "LISTENING": "말씀하세요. 다시 누르거나 손을 떼면 끝납니다.",
             "THINKING": "작업 브리핑을 보고 답을 만드는 중",
             "SPEAKING": "누르면 끊고 새 질문을 들어요",

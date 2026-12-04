@@ -58,6 +58,11 @@ class Earcons:
         with self._lock:
             self._buf, self._pos = self._sounds[name], 0
 
+    def busy(self) -> bool:
+        """A beep is playing (the wake word listener must not hear it as speech)."""
+        with self._lock:
+            return self._buf is not None
+
     def duration_ms(self, name: str) -> int:
         return round(len(self._sounds[name]) / SR * 1000)
 

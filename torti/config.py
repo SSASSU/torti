@@ -25,6 +25,7 @@ class Settings:
     vad: int = 2
     min_rms: float = 0.003
     end_silence_ms: int = 700
+    wake: bool = False  # "토르티, …" asks without the pedal (wake.py); off until tried with your own voice
     tts_rate: int | None = None  # None: follow the project's mood
     tts_engine: str = "chatterbox"  # chatterbox (natural voice, .venv-tts) | sapi (Windows Heami)
     tts_voice: str = "female"  # chatterbox voice: female (Heami's timbre) | male (built-in) | path to a wav
@@ -78,6 +79,8 @@ def build_parser(description: str = "Torti") -> argparse.ArgumentParser:
     ap.add_argument("--vad", type=int, choices=(0, 1, 2, 3), help="VAD 민감도 (3=소음에 가장 엄격)")
     ap.add_argument("--min-rms", type=float, help="이 RMS 미만은 무음 취급 (기본 0.003)")
     ap.add_argument("--end-silence-ms", type=int, help="이만큼 조용하면 발화 끝 (기본 700)")
+    ap.add_argument("--wake", action="store_true",
+                    help="호출어 켜기: \"토르티, …\"로 시작하는 말은 페달 없이 질문 (GUI에서 끄고 켤 수 있음)")
     ap.add_argument("--tts-rate", type=int, help="SAPI 속도 -10..10 (기본: 작업 분위기에 맞춤)")
     ap.add_argument("--tts-voice", help="목소리: female(여성, 기본) / male(남성) / 참고 음성 wav 경로")
     ap.add_argument("--tts-engine", choices=("chatterbox", "sapi"),

@@ -31,7 +31,10 @@ def echoes_prompt(text: str, prompt: str | None) -> bool:
     if not norm or not prompt:
         return False
     sentences = [re.sub(r"[\s.,!?~]", "", s) for s in re.split(r"[.!?]", prompt)]
-    return norm == "토르티" or norm in {s for s in sentences if s}
+    return (norm == "토르티" and "토르티" in prompt) or norm in {s for s in sentences if s}
+
+
+_OWN_PROMPT = object()  # transcribe() default: the prompt the model was set up with
 
 
 @dataclass
@@ -39,6 +42,8 @@ class SttResult:
     text: str
     seconds: float
     language_probability: float
+    no_speech: float = 0.0  # Whisper's highest no_speech_prob over the segments
+    logprob: float = 0.0  # lowest avg_logprob over the segments: how sure it was of the words
 
 
 class WhisperStt:
@@ -70,19 +75,24 @@ class WhisperStt:
         self.transcribe(np.zeros(16000, dtype=np.float32))
         return time.perf_counter() - t
 
-    def transcribe(self, audio: np.ndarray) -> SttResult:
-        """``audio``: mono float32 in [-1, 1] at 16 kHz."""
+    def transcribe(self, audio: np.ndarray, prompt: str | None | object = _OWN_PROMPT, raw: bool = False) -> SttResult:
+        """``audio``: mono float32 in [-1, 1] at 16 kHz. ``prompt``: another vocabulary hint, or None.
+        ``raw``: keep what the filters below would drop (the wake word judges a bare name itself)."""
+        prompt = self.initial_prompt if prompt is _OWN_PROMPT else prompt
         t = time.perf_counter()
         segments, info = self._model.transcribe(
             audio,
             language="ko",
             beam_size=self.beam_size,
-            initial_prompt=self.initial_prompt,
+            initial_prompt=prompt,
             condition_on_previous_text=False,
             without_timestamps=True,
             vad_filter=False,  # audio is already endpointed by our VAD
         )
-        text = "".join(s.text for s in segments).strip()
-        if any(h in text for h in _HALLUCINATIONS) or echoes_prompt(text, self.initial_prompt):
+        segs = list(segments)
+        text = "".join(s.text for s in segs).strip()
+        no_speech = max((getattr(s, "no_speech_prob", 0.0) for s in segs), default=0.0)
+        logprob = min((getattr(s, "avg_logprob", 0.0) for s in segs), default=0.0)
+        if not raw and (any(h in text for h in _HALLUCINATIONS) or echoes_prompt(text, prompt)):
             text = ""
-        return SttResult(text, time.perf_counter() - t, info.language_probability)
+        return SttResult(text, time.perf_counter() - t, info.language_probability, no_speech, logprob)
