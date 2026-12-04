@@ -1284,7 +1284,9 @@ class MainWindow(QMainWindow):
 
     def on_event(self, kind: str, data: dict) -> None:  # noqa: C901 - one switch for all engine events
         if kind == "log":
-            self.log_view.append(f"[{time.strftime('%H:%M:%S')}] {html.escape(data['text'])}")
+            stamp = time.strftime("%H:%M:%S")
+            self.log_view.append(f"[{stamp}] {html.escape(data['text'])}")
+            echo_console(f"[{stamp}] {data['text']}")
         elif kind == "state":
             self._set_state(data["state"])
         elif kind == "wake":
@@ -1612,7 +1614,20 @@ def apply_dark_theme(app: QApplication) -> None:
     app.setStyleSheet(QSS)
 
 
+def echo_console(line: str) -> None:
+    """Log tab lines also go to the console Torti was started from (none under pythonw), so a run can
+    be followed or kept: the tab itself is gone when Torti closes."""
+    if sys.stdout is None:
+        return
+    try:
+        print(line, flush=True)
+    except (OSError, ValueError, UnicodeEncodeError):
+        pass
+
+
 def run(settings: Settings) -> int:
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # a cp949 console cannot show every character
     app = QApplication.instance() or QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     apply_dark_theme(app)
