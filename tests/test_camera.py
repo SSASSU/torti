@@ -126,3 +126,22 @@ def test_encode_jpeg_keeps_full_color_resolution():
     components = jpeg[sof + 9]
     factors = [jpeg[sof + 10 + 3 * i + 1] for i in range(components)]
     assert components == 3 and factors == [0x11, 0x11, 0x11]  # 4:4:4, no chroma subsampling
+
+
+def test_zoom_minimap_draws_reuses_and_skips_small_views():
+    import cv2
+
+    from torti.gui import draw_zoom_hud, zoom_thumb
+
+    full = np.zeros((1080, 1920, 3), np.uint8)
+    full[:, 960:] = 200  # right half bright
+    view = np.zeros((831, 1479, 4), np.uint8)  # a preview QImage's pixels (BGRA)
+    thumb = draw_zoom_hud(view, full, (0.25, 0.25, 0.75, 0.75), 2.0)
+    assert thumb is not None and thumb.shape == (166, 295, 3)
+    ref = cv2.resize(full, (295, 166), interpolation=cv2.INTER_AREA)
+    assert np.abs(thumb.astype(int) - ref.astype(int)).max() <= 2  # two-step shrink = area average
+    assert view[-20, -20, 3] == 255 and view[-20, -20, 0] > 100  # drawn, opaque, bright right half
+    again = draw_zoom_hud(view, full, (0.5, 0.5, 1.0, 1.0), 2.0, thumb)
+    assert again is thumb  # reused, not made again
+    assert draw_zoom_hud(np.zeros((80, 130, 4), np.uint8), full, (0, 0, 1, 1), 1.5) is None  # no room for 120 px
+    assert zoom_thumb(cv2.rotate(full, cv2.ROTATE_90_CLOCKWISE), 120, 213).shape == (213, 120, 3)

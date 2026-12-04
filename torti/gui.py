@@ -397,24 +397,39 @@ class ZoomView(QLabel):
         self.reset.emit()
 
 
-def draw_zoom_hud(img: np.ndarray, full: np.ndarray, rect: tuple[float, float, float, float], factor: float) -> None:
-    """On a zoomed view: a minimap of the whole desk at bottom right (the factor is an overlay pill)."""
+def zoom_thumb(full: np.ndarray, tw: int, th: int) -> np.ndarray:
+    """The whole desk, area-averaged down to the minimap. OpenCV's area resize is quick only for a
+    whole-number factor, so it first shrinks by one (1080p -> 295 px: 6.5 -> 3.4 ms)."""
+    fh, fw = full.shape[:2]
+    k = min(fw // tw, fh // th)
+    if k >= 2:
+        full = cv2.resize(full[:fh - fh % k, :fw - fw % k], (fw // k, fh // k), interpolation=cv2.INTER_AREA)
+    return cv2.resize(full, (tw, th), interpolation=cv2.INTER_AREA)
+
+
+def draw_zoom_hud(img: np.ndarray, full: np.ndarray, rect: tuple[float, float, float, float], factor: float,
+                  thumb: np.ndarray | None = None) -> np.ndarray | None:
+    """On a zoomed view: a minimap of the whole desk at bottom right (the factor is an overlay pill).
+    ``thumb``: a recent zoom_thumb to reuse (the live view refreshes it 15 times a second, the window
+    rectangle every frame). Returns the thumbnail used, or None when the view is too small for one."""
     h, w, ch = img.shape
     tw = max(120, w // 5)
     th = round(tw * full.shape[0] / full.shape[1])
     if tw + 24 > w or th + 24 > h:
-        return
-    thumb = cv2.resize(full, (tw, th), interpolation=cv2.INTER_AREA)
-    thumb = (thumb * 0.75).astype(np.uint8)  # dim, so the window rectangle stands out
+        return None
+    if thumb is None or thumb.shape[:2] != (th, tw):
+        thumb = zoom_thumb(full, tw, th)
+    shown = (thumb * 0.75).astype(np.uint8)  # dim, so the window rectangle stands out
     x1, y1, x2, y2 = rect
     a, b = (round(x1 * tw), round(y1 * th)), (round(x2 * tw) - 1, round(y2 * th) - 1)
-    thumb[a[1]:b[1], a[0]:b[0]] = (thumb[a[1]:b[1], a[0]:b[0]] / 0.75).clip(0, 255).astype(np.uint8)
+    shown[a[1]:b[1], a[0]:b[0]] = thumb[a[1]:b[1], a[0]:b[0]]
     if ch == 4:  # drawing straight into a preview QImage (BGRA, opaque)
-        thumb = cv2.cvtColor(thumb, cv2.COLOR_BGR2BGRA)
-    cv2.rectangle(thumb, a, b, (19, 106, 255, 255)[:ch], 2, cv2.LINE_AA)  # accent (BGR)
+        shown = cv2.cvtColor(shown, cv2.COLOR_BGR2BGRA)
+    cv2.rectangle(shown, a, b, (19, 106, 255, 255)[:ch], 2, cv2.LINE_AA)  # accent (BGR)
     ox, oy = w - tw - 12, h - th - 12
-    img[oy:oy + th, ox:ox + tw] = thumb
+    img[oy:oy + th, ox:ox + tw] = shown
     cv2.rectangle(img, (ox - 1, oy - 1), (ox + tw, oy + th), (70, 70, 70, 255)[:ch], 1)
+    return thumb
 
 
 def draw_marks(img: QImage, marks: list[dict]) -> QPixmap:
@@ -1151,6 +1166,7 @@ class MainWindow(QMainWindow):
         layout, zoom minimap), off the GUI thread. OpenCV releases the GIL, so this runs alongside the
         UI; the GUI thread only wraps the result (_show_live)."""
         last, warned = -1, False
+        thumb, thumb_frame = None, -1  # zoom minimap, refreshed every 4th frame
         while self._rendering:
             target, cam = self._live_target, self.engine.camera
             if target is None or cam is None:
@@ -1165,7 +1181,10 @@ class MainWindow(QMainWindow):
                 zoom = copy.copy(self.engine.zoom)  # the GUI may change it meanwhile
                 img, stretch = preview_qimage(zoom.crop(full), target[0], target[1])
                 if zoom.active:
-                    draw_zoom_hud(qimage_array(img), full, zoom.rect(), zoom.factor)
+                    reuse = thumb if 0 <= frame_id - thumb_frame < 4 else None
+                    used = draw_zoom_hud(qimage_array(img), full, zoom.rect(), zoom.factor, reuse)
+                    if used is not reuse:
+                        thumb, thumb_frame = used, frame_id
             except Exception as e:  # noqa: BLE001 - one bad frame must not end the live view
                 if not warned:
                     print(f"[view] render failed: {e!r}", file=sys.stderr, flush=True)
