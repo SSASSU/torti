@@ -50,6 +50,10 @@ def test_speakable_units_and_markdown():
 
 def test_commands():
     assert match_command("멈춰") == "stop"
+    assert match_command("대화창 숨겨") == "hide_chat"
+    assert match_command("채팅 꺼줘.") == "hide_chat"
+    assert match_command("대화창 보여줘") == "show_chat"
+    assert match_command("채팅창 열어 줘") == "show_chat"
     assert match_command("그만해.") == "stop"
     assert match_command("다시 말해줘") == "repeat"
     assert match_command("새 대화") == "new"

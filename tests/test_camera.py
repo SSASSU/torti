@@ -87,7 +87,10 @@ def test_preview_qimage_fits_and_owns_its_pixels():
     frame = np.zeros((1080, 1920, 3), np.uint8)
     frame[:, :, 2] = 200  # red in BGR
     img, stretch = preview_qimage(frame, 1479.0, 900.0)
-    assert (img.width(), img.height(), stretch) == (1479, 831, 1.0)  # aspect kept, fitted to the width
+    assert (img.width(), img.height()) == (1920, 1080)  # shrinking a little is left to the GPU
+    assert abs(stretch - 1479 / 1920) < 0.01  # drawn this much smaller, aspect kept, fitted to the width
+    small, stretch = preview_qimage(frame, 640.0, 400.0)  # below half size: area-averaged here
+    assert (small.width(), small.height(), stretch) == (640, 360, 1.0)
     del frame  # the picture must not point into the frame's memory
     px = qimage_array(img)[10, 10]
     assert tuple(px) == (0, 0, 200, 255)  # BGRA order, opaque (RGB32 needs alpha 0xFF)

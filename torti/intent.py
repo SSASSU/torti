@@ -7,6 +7,10 @@ import re
 # command -> keywords (spaces removed). Matched only for short utterances so that
 # questions that merely contain a keyword ("그만큼 넣어야 돼?") still go to the AI.
 _COMMANDS = {  # checked in order: the worker commands come before "stop"/"cancel" they contain
+    "hide_chat": ("대화창숨겨", "대화창꺼", "대화창닫아", "대화창치워", "채팅숨겨", "채팅창숨겨", "채팅꺼", "채팅창꺼",
+                  "채팅창닫아", "대화숨겨", "패널숨겨"),
+    "show_chat": ("대화창보여", "대화창열어", "대화창켜", "대화창띄워", "채팅보여", "채팅창보여", "채팅열어", "채팅창열어",
+                  "채팅켜", "채팅창켜", "대화보여", "패널보여"),
     "work_stop": ("작업멈춰", "작업그만", "작업중단", "작업취소", "작업스톱"),
     "work_undo": ("되돌려", "작업되돌", "원상복구", "방금거취소"),
     "stop": ("멈춰", "그만", "스톱", "정지", "조용"),

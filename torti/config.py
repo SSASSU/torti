@@ -38,6 +38,7 @@ class Settings:
     push_photos: bool = False
     last_project: str | None = None  # project name or folder path
     text_speaks: bool = False  # answers to typed questions are also spoken
+    chat_hidden: bool = False  # the conversation panel over the camera is folded away
 
     @classmethod
     def load(cls) -> Settings:

@@ -136,7 +136,9 @@ def main() -> None:
         action()
 
         def grab() -> None:
-            win.grab().save(str(out / f"{name}.png"))
+            # the window as composed on screen: QWidget.grab() reads the OpenGL view as noise
+            win.raise_()
+            win.screen().grabWindow(int(win.winId())).save(str(out / f"{name}.png"))
             print("saved", name, flush=True)
             run(i + 1)
 

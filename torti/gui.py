@@ -2,8 +2,9 @@
 
 Everything feeds one conversation: voice (hotkey/pedal/button), typed chat, the camera, reference
 images, location marks drawn on them, the work project and its Claude Code sessions.
-Layout: project bar on top; the view (camera / reference / marked image) on the left; the voice
-state, conversation with a text box, briefing, log and settings on the right; push-to-talk below.
+Layout: the view (camera / reference / marked image, OpenGL) fills the window; translucent panels lie over
+it: the project bar on top, the voice state, conversation with a text box, briefing, log and settings
+on the right (folds away with F11), push-to-talk and view controls below.
 Placeholder icons are drawn in code until the set in docs/ICONS.md exists.
 """
 
@@ -21,15 +22,16 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction, QBrush, QCloseEvent, QColor, QConicalGradient, QFont, QIcon, QImage, QPainter, QPainterPath, QPalette,
     QFontMetricsF, QKeySequence, QPen, QPixmap, QRadialGradient, QShortcut,
 )
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QPushButton,
-    QSizePolicy, QSplitter, QSystemTrayIcon, QTabWidget, QTextBrowser, QVBoxLayout, QWidget,
+    QSizePolicy, QSystemTrayIcon, QTabWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from .config import Settings
@@ -69,18 +71,30 @@ QWidget {{ color: {C['text']}; font-size: 10pt; }}
 QMainWindow, QDialog {{ background: {C['bg']}; }}
 #Panel {{ background: {C['panel']}; border: 1px solid #242424; border-radius: 14px; }}
 #Card {{ background: {C['card']}; border: 1px solid {C['line']}; border-radius: 12px; }}
+#Glass {{ background: rgba(14, 14, 16, 196); border: 1px solid rgba(255, 255, 255, 24); border-radius: 16px; }}
+QPushButton#Fold {{ background: rgba(255, 255, 255, 16); border: 1px solid rgba(255, 255, 255, 30); border-radius: 8px;
+    color: {C['text']}; font-size: 10pt; padding: 5px 10px; }}
+QPushButton#Fold:hover {{ background: rgba(255, 255, 255, 34); }}
+QPushButton#Handle {{ background: rgba(14, 14, 16, 205); border: 1px solid rgba(255, 255, 255, 30); border-right: none;
+    border-top-left-radius: 12px; border-bottom-left-radius: 12px; border-top-right-radius: 0; border-bottom-right-radius: 0;
+    padding: 12px 16px; font-size: 11pt; font-weight: 700; }}
+#GlassBar {{ background: rgba(10, 10, 12, 150); border: none; }}
+#GlassCard {{ background: rgba(255, 255, 255, 9); border: 1px solid rgba(255, 255, 255, 16); border-radius: 12px; }}
+#Status {{ color: #8E8B85; font-family: Consolas; font-size: 8.5pt; }}
 #Wordmark {{ font-family: {LATIN}; font-size: 15pt; font-weight: 700; letter-spacing: 4px; color: {C['text']}; }}
 #Tag {{ font-family: {LATIN}; font-size: 8pt; letter-spacing: 2px; color: {C['dim']}; }}
-#Chip {{ border-radius: 10px; padding: 3px 10px; color: {C['text']}; background: #242424; border: 1px solid {C['line']}; }}
+#Chip {{ border-radius: 10px; padding: 3px 10px; color: {C['text']}; background: rgba(36, 36, 38, 200);
+    border: 1px solid rgba(255, 255, 255, 20); }}
 #StateText {{ font-size: 18pt; font-weight: 700; }}
 #Hint {{ color: {C['dim']}; }}
 #NowText {{ font-size: 14pt; font-weight: 700; color: {C['text']}; }}
 #NextText {{ color: #B9B5AE; }}
 #Caution {{ color: {C['amber']}; }}
-QPushButton {{ background: #232323; border: 1px solid #333333; border-bottom: 2px solid #0A0A0A;
-    border-radius: 8px; padding: 6px 12px; }}
-QPushButton:hover {{ background: #2A2A2A; }}
-QPushButton:pressed {{ background: #1C1C1C; border-bottom: 1px solid #0A0A0A; padding-top: 7px; }}
+QPushButton {{ background: rgba(38, 38, 40, 215); border: 1px solid rgba(255, 255, 255, 22);
+    border-bottom: 2px solid rgba(0, 0, 0, 160); border-radius: 8px; padding: 6px 12px; }}
+QPushButton:hover {{ background: rgba(50, 50, 52, 225); }}
+QPushButton:pressed {{ background: rgba(28, 28, 30, 225); border-bottom: 1px solid rgba(0, 0, 0, 160); padding-top: 7px; }}
+QPushButton::menu-indicator {{ image: none; width: 0; }}
 QPushButton:disabled {{ color: #555555; }}
 QPushButton:checked {{ background: #2E2118; border-color: {C['accent']}; }}
 QPushButton#Talk {{ background: {C['accent']}; color: #161009; border: none; border-bottom: 3px solid #A94300;
@@ -88,7 +102,13 @@ QPushButton#Talk {{ background: {C['accent']}; color: #161009; border: none; bor
 QPushButton#Talk:pressed {{ background: #FF7F36; border-bottom: 1px solid #A94300; padding-top: 14px; }}
 QPushButton#Talk:disabled {{ background: #3A2A20; color: #7A6A60; border-bottom-color: #261A12; }}
 QPushButton#Key {{ font-family: {LATIN}; font-size: 11pt; padding: 4px 0; }}
-QComboBox, QLineEdit, QListWidget {{ background: #161616; border: 1px solid #303030; border-radius: 8px; padding: 6px 9px; }}
+QComboBox, QLineEdit, QListWidget {{ background: rgba(0, 0, 0, 120); border: 1px solid rgba(255, 255, 255, 26);
+    border-radius: 8px; padding: 6px 9px; }}
+QComboBox QAbstractItemView {{ background: #1A1A1A; }}
+QMenu {{ background: #1C1C1E; border: 1px solid #333333; padding: 4px; }}
+QMenu::item {{ padding: 7px 18px; border-radius: 6px; }}
+QMenu::item:selected {{ background: #2E2118; }}
+QMenu::separator {{ height: 1px; background: #333333; margin: 4px 8px; }}
 QLineEdit:focus {{ border: 1px solid {C['accent']}; }}
 QListWidget::item {{ padding: 6px; }}
 QListWidget::item:selected {{ background: #2E2118; }}
@@ -96,12 +116,17 @@ QTabWidget::pane {{ border: none; }}
 QTabBar::tab {{ background: transparent; color: {C['dim']}; padding: 7px 14px; border-bottom: 2px solid transparent; }}
 QTabBar::tab:selected {{ color: {C['text']}; border-bottom: 2px solid {C['accent']}; }}
 QTextBrowser {{ background: transparent; border: none; }}
-QSplitter::handle {{ background: transparent; }}
 QStatusBar {{ color: #6F6C66; font-family: Consolas; font-size: 8.5pt; }}
 QToolTip {{ background: {C['card']}; color: {C['text']}; border: 1px solid #333333; padding: 6px; }}
-QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}
-QScrollBar::handle:vertical {{ background: #2E2E2E; border-radius: 4px; min-height: 24px; }}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; border: none; }}
+QScrollBar::handle:vertical {{ background: rgba(255, 255, 255, 60); border-radius: 3px; min-height: 28px; margin: 0 2px; }}
+QScrollBar::handle:vertical:hover {{ background: rgba(255, 255, 255, 110); }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; border: none; background: none; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
+QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; border: none; }}
+QScrollBar::handle:horizontal {{ background: rgba(255, 255, 255, 60); border-radius: 3px; min-width: 28px; margin: 2px 0; }}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; border: none; background: none; }}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: none; }}
 QCheckBox::indicator {{ width: 14px; height: 14px; border-radius: 4px; border: 1px solid #444; background: #161616; }}
 QCheckBox::indicator:checked {{ background: {C['accent']}; border-color: {C['accent']}; }}
 """
@@ -138,7 +163,29 @@ def mini_label(text: str) -> QLabel:
     return QLabel(text, objectName="Tag")
 
 
-class DotMeter(QWidget):
+class GlLayer(QOpenGLWidget):
+    """A small widget that changes many times a second (state orb, mic meter), drawn by the GPU on top
+    of the panels. As a plain widget over the OpenGL camera view, each change made Qt redraw and send
+    the window's picture again: the orb's 30 redraws a second took the live view from ~22 to ~52 ms
+    between frames, and the conversation was repainted 10 times a second. ``draw(painter)`` paints."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setAttribute(Qt.WA_AlwaysStackOnTop)  # see-through: the panel shows around the drawing
+
+    def paintGL(self) -> None:  # noqa: N802 - Qt override
+        p = QPainter(self)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.fillRect(self.rect(), Qt.transparent)
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        self.draw(p)
+        p.end()
+
+    def draw(self, p: QPainter) -> None:
+        raise NotImplementedError
+
+
+class DotMeter(GlLayer):
     """Level as a row of dots, dot-matrix style (mic input; zoom factor)."""
 
     def __init__(self, dots: int = 24, color: str = C["accent"]) -> None:
@@ -148,14 +195,21 @@ class DotMeter(QWidget):
         self.setMinimumWidth(dots * 9)
         self.setMaximumWidth(dots * 11)
 
-    def set_level(self, level: float) -> None:
+    def set_level(self, level: float, now: bool = True) -> None:
+        """``now=False``: drawn at the next ``flush`` (with the next camera frame, see GlLayer)."""
         level = max(0.0, min(1.0, level))
         if abs(level - self.level) > 0.01:
             self.level = level
+            self._dirty = True
+        if now:
+            self.flush()
+
+    def flush(self) -> None:
+        if getattr(self, "_dirty", False):
+            self._dirty = False
             self.update()
 
-    def paintEvent(self, _e) -> None:  # noqa: N802
-        p = QPainter(self)
+    def draw(self, p: QPainter) -> None:
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
         gap = self.width() / self.dots
@@ -163,7 +217,6 @@ class DotMeter(QWidget):
         for i in range(self.dots):
             p.setBrush(QColor(self.color) if i < lit else QColor(C["dot"]))
             p.drawEllipse(QPointF(gap * (i + 0.5), self.height() / 2), 2.6, 2.6)
-        p.end()
 
 
 def bgr_to_qimage(bgr: np.ndarray) -> QImage:
@@ -171,25 +224,27 @@ def bgr_to_qimage(bgr: np.ndarray) -> QImage:
     return QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888).copy()
 
 
-PAINT_STRETCH_PX = 2_500_000  # a view bigger than this gets the frame's own pixels, stretched while painting
+PAINT_STRETCH_PX = 2_500_000  # enlarging to more than this: the frame's own pixels, stretched by the GPU
 CUBIC_PX = 1_600_000  # enlarging (zoom) up to this size is bicubic: 22-32% sharper than bilinear, +1-3.5 ms
+GPU_SHRINK = 0.5  # shrinking down to this scale is left to the GPU (bilinear; smaller needs area averaging)
 
 
 def preview_qimage(frame: np.ndarray, w: float, h: float) -> tuple[QImage, float]:
     """Camera picture fitted into ``w`` x ``h`` physical pixels, in Qt's RGB32 layout (a QImage that
     owns its pixels), and how much the view must still stretch it (1.0: shown pixel for pixel).
 
-    Runs for every camera frame (60 fps), so it is about CPU time across all threads. Bilinear shrinking
-    (area averaging below half size) looks the same as area averaging (PSNR 47.6 dB against it at 150%
-    scaling) for a fifth of the CPU of Qt's smooth scaling: 4.8 vs 23-30 ms per frame including the
-    color conversion, which is written straight into the QImage. A big view (over PAINT_STRETCH_PX,
-    the full-screen view on a 4K monitor) gets the frame's own pixels instead: making 6 MP here would
-    take 28 ms a frame, while the view stretches it smoothly as it paints in about 9 ms."""
+    Runs for every camera frame (60 fps), so it is about CPU time across all threads. The view draws
+    with OpenGL, so stretching costs the GPU and no CPU: a picture to be shrunk by GPU_SHRINK or less,
+    or enlarged past PAINT_STRETCH_PX, keeps the frame's own pixels. Shrinking 1080p to a 1794-px view
+    on the CPU took 12.5 ms (cv2 bilinear, one thread) plus 4.7 ms for the color conversion, and the
+    window showed ~30 of 60 frames. Enlarging a zoomed crop stays on the CPU, bicubic up to CUBIC_PX:
+    small print is 22-32% sharper than the GPU's bilinear. Much smaller views (the picture below half
+    size) are area-averaged here, which the GPU's bilinear sampling would alias."""
     fh, fw = frame.shape[:2]
     scale = min(w / fw, h / fh)
     tw, th = max(1, int(fw * scale)), max(1, int(fh * scale))
     stretch = 1.0
-    if tw * th > PAINT_STRETCH_PX:
+    if GPU_SHRINK <= scale < 1 or tw * th > PAINT_STRETCH_PX:
         stretch, tw, th = tw / fw, fw, fh
     img = QImage(tw, th, QImage.Format_RGB32)
     dst = qimage_array(img)
@@ -212,15 +267,20 @@ def jpeg_to_qimage(jpeg: bytes) -> QImage:
     return bgr_to_qimage(cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR))
 
 
-class ZoomView(QLabel):
-    """The view; on the live camera the wheel zooms at the cursor, dragging moves, double-click shows all."""
+class ZoomView(QOpenGLWidget):
+    """The view; on the live camera the wheel zooms at the cursor, dragging moves, double-click shows all.
+
+    Drawn with OpenGL: the GPU scales the picture, and the translucent panels laid over the view are
+    composed over it by the GPU too, so a new camera frame redraws neither. As a plain widget, every
+    frame also repainted the panels (0.42 -> 0.83 cores with the side panel's conversation)."""
 
     wheel = Signal(float, float, float)  # u, v in the shown image (0..1), wheel steps
     drag = Signal(float, float)  # movement as fractions of the shown image
     reset = Signal()
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(self, text: str = "") -> None:
+        super().__init__()
+        self._text = text  # a message shown instead of a picture ("카메라 준비 중")
         self._last: QPointF | None = None
         # overlay drawn over the picture (set by the window each frame)
         self.state, self.level, self.phase = "LOADING", 0.0, 0.0
@@ -235,68 +295,74 @@ class ZoomView(QLabel):
         self._ko.setPixelSize(13)
         self._ko_bold = QFont(self._ko)
         self._ko_bold.setBold(True)
-        self._pm: QPixmap | None = None  # the picture shown; drawn here, not by QLabel (see setPixmap)
+        self._msg_font = QFont("Malgun Gothic")
+        self._msg_font.setPixelSize(15)
+        self._pm: QPixmap | None = None  # the picture shown
         self.track: tuple[tuple[float, float, float, float], str] | None = None  # (box in the picture, label)
+        # widget units covered by the panels laid over the view (left, top, right, bottom): the pills,
+        # caption and banner stay inside the rest; the picture itself fills the whole view
+        self.insets: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
 
-    def setPixmap(self, pm: QPixmap, track=None) -> None:  # noqa: N802 - Qt override
-        """Show a picture; it is drawn by paintEvent. QLabel.setPixmap would re-lay out the window on
-        every call (60 times a second for the live view) and keep the picture as a QIcon, which drops
-        a device pixel ratio other than the screen's (a picture the view stretches).
-        ``track``: the part being followed on this (live) picture, see ``_track``."""
-        if self.text():
-            QLabel.setText(self, "")  # a message ("카메라 다시 연결하는 중…") gives way to the picture
+    def setPixmap(self, pm: QPixmap, track=None) -> None:  # noqa: N802 - QLabel's name, kept
+        """Show a picture (its device pixel ratio says how big: one the GPU stretches has fewer
+        pixels than its place on screen). ``track``: the part being followed on this (live) picture."""
+        self._text = ""
         self._pm = pm
         self.track = track
         self.update()
 
-    def setText(self, text: str) -> None:  # noqa: N802 - Qt override
+    def text(self) -> str:
+        return self._text
+
+    def setText(self, text: str) -> None:  # noqa: N802
         self._pm = None
-        super().setText(text)
+        self._text = text
         self.update()
 
     def clear(self) -> None:
         self._pm = None
-        super().clear()
+        self._text = ""
         self.update()
 
-    def paintEvent(self, e) -> None:  # noqa: N802
-        pm = self._pm
-        if pm is None or pm.isNull():
-            super().paintEvent(e)  # a message
-        else:
-            QFrame.paintEvent(self, e)  # background and frame, as QLabel would
-            p = QPainter(self)
-            r = self._image_rect()
-            if abs(pm.devicePixelRatio() - self.devicePixelRatioF()) > 0.01:
-                # fewer pixels than its place on screen (the big view, see preview_qimage): stretch smoothly
-                p.setRenderHint(QPainter.SmoothPixmapTransform)
-                p.drawPixmap(r, pm, QRectF(pm.rect()))
-            else:
-                p.drawPixmap(r.topLeft(), pm)  # pixel for pixel
-            p.end()
-        r = self._image_rect()
-        if r is None:
-            return
+    def paintGL(self) -> None:  # noqa: N802 - Qt override
         p = QPainter(self)
+        p.fillRect(self.rect(), QColor(C["ink"]))
+        pm, r = self._pm, self._image_rect()
+        if r is None:
+            if self._text:
+                p.setPen(QColor(C["faint"]))
+                p.setFont(self._msg_font)
+                p.drawText(self.rect(), Qt.AlignCenter, self._text)
+            p.end()
+            return
+        p.setRenderHint(QPainter.SmoothPixmapTransform)  # GPU bilinear when it is stretched
+        p.drawPixmap(r, pm, QRectF(pm.rect()))
         p.setRenderHint(QPainter.Antialiasing)
         if self.track:
             self._track(p, r)
         self._edge(p, r)
-        x = r.left() + 12
+        s = self.safe_rect(r)
+        x = s.left() + 12
         if self.source:
-            x += self._pill(p, x, r.top() + 12, self.source[1], self.source[0], self._latin) + 8
+            x += self._pill(p, x, s.top() + 12, self.source[1], self.source[0], self._latin) + 8
         if self.state in ("LISTENING", "THINKING", "TRANSCRIBING", "SPEAKING", "ANALYZING"):
             label, color = STATES[self.state]
-            self._pill(p, x, r.top() + 12, label, color, self._ko)
+            self._pill(p, x, s.top() + 12, label, color, self._ko)
         if self.zoom > 1.01:
             text = f"ZOOM {self.zoom:.1f}×"
             w = self._pill_width(text, self._latin, dots=4)
-            self._pill(p, r.right() - 12 - w, r.top() + 12, text, None, self._latin, dots=(4, round(self.zoom)))
+            self._pill(p, s.right() - 12 - w, s.top() + 12, text, None, self._latin, dots=(4, round(self.zoom)))
         if self.caption:
-            self._pill(p, r.left() + 12, r.bottom() - 12 - 28, self.caption, C["amber"], self._ko)
+            self._pill(p, s.left() + 12, s.bottom() - 12 - 28, self.caption, C["amber"], self._ko)
         if self.banner and time.monotonic() < self.banner_until:
-            self._banner(p, r)
+            self._banner(p, s)
         p.end()
+
+    def safe_rect(self, r: QRectF) -> QRectF:
+        """The part of picture ``r`` not under a panel (all of it if too little is left)."""
+        left, top, right, bottom = self.insets
+        s = r.intersected(QRectF(left, top, self.width() - left - right, self.height() - top - bottom))
+        return s if s.width() > 160 and s.height() > 100 else r
 
     def _track(self, p: QPainter, r: QRectF) -> None:
         """The followed part: an outline with its name. Nothing while it is lost (being searched for)."""
@@ -440,14 +506,17 @@ def zoom_thumb(full: np.ndarray, tw: int, th: int) -> np.ndarray:
 
 
 def draw_zoom_hud(img: np.ndarray, full: np.ndarray, rect: tuple[float, float, float, float], factor: float,
-                  thumb: np.ndarray | None = None) -> np.ndarray | None:
-    """On a zoomed view: a minimap of the whole desk at bottom right (the factor is an overlay pill).
-    ``thumb``: a recent zoom_thumb to reuse (the live view refreshes it 15 times a second, the window
-    rectangle every frame). Returns the thumbnail used, or None when the view is too small for one."""
+                  thumb: np.ndarray | None = None, area: tuple[float, float, float, float] = (0, 0, 1, 1),
+                  left: bool = False) -> np.ndarray | None:
+    """On a zoomed view: a minimap of the whole desk at the bottom right, or left, of ``area`` (fractions
+    of the picture not under a panel; the factor is an overlay pill). ``thumb``: a recent zoom_thumb to
+    reuse (the live view refreshes it 15 times a second, the window rectangle every frame). Returns the
+    thumbnail used, or None when the view is too small for one."""
     h, w, ch = img.shape
-    tw = max(120, w // 5)
+    ax1, ay1, ax2, ay2 = round(area[0] * w), round(area[1] * h), round(area[2] * w), round(area[3] * h)
+    tw = max(120, (ax2 - ax1) // 5)
     th = round(tw * full.shape[0] / full.shape[1])
-    if tw + 24 > w or th + 24 > h:
+    if tw + 24 > ax2 - ax1 or th + 24 > ay2 - ay1:
         return None
     if thumb is None or thumb.shape[:2] != (th, tw):
         thumb = zoom_thumb(full, tw, th)
@@ -458,7 +527,7 @@ def draw_zoom_hud(img: np.ndarray, full: np.ndarray, rect: tuple[float, float, f
     if ch == 4:  # drawing straight into a preview QImage (BGRA, opaque)
         shown = cv2.cvtColor(shown, cv2.COLOR_BGR2BGRA)
     cv2.rectangle(shown, a, b, (19, 106, 255, 255)[:ch], 2, cv2.LINE_AA)  # accent (BGR)
-    ox, oy = w - tw - 12, h - th - 12
+    ox, oy = (ax1 + 12 if left else ax2 - tw - 12), ay2 - th - 12
     img[oy:oy + th, ox:ox + tw] = shown
     cv2.rectangle(img, (ox - 1, oy - 1), (ox + tw, oy + th), (70, 70, 70, 255)[:ch], 1)
     return thumb
@@ -506,35 +575,67 @@ def draw_marks(img: QImage, marks: list[dict]) -> QPixmap:
     return pm
 
 
+class Glass(QFrame):
+    """A translucent panel laid over the camera picture."""
+
+    def __init__(self, parent: QWidget, name: str = "Glass") -> None:
+        super().__init__(parent, objectName=name)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+
+
+class StatusLine(QLabel):
+    """One line of status in the top bar (what QStatusBar did): ``showMessage(text, ms)``."""
+
+    def __init__(self) -> None:
+        super().__init__("", objectName="Status")
+        self.setMinimumWidth(40)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._timer = QTimer(self, singleShot=True, timeout=self.clear)
+
+    def showMessage(self, text: str, ms: int = 0) -> None:  # noqa: N802 - same name as QStatusBar's
+        self.setText(text)
+        self.setToolTip(text)
+        self._timer.stop()
+        if ms:
+            self._timer.start(ms)
+
+
 class Bridge(QObject):
     """Engine callbacks arrive on worker threads; a queued signal brings them to the UI thread."""
 
     event = Signal(str, object)
 
 
-class StateOrb(QWidget):
+class _Orb:
     """Voice state as a soft, matte sphere (voice-orb references, kept calm): it swells with the voice
     while listening, a highlight drifts across it while thinking, and quiet rings leave it while
-    speaking. Idle it rests dim. No glow halo."""
+    speaking. Idle it rests dim. No glow halo. Mixed into a plain widget or a GPU layer."""
 
-    def __init__(self, size: int = 150) -> None:
-        super().__init__()
+    def _setup(self, size: int) -> None:
         self.state = "LOADING"
         self.level = 0.0
         self.phase = 0.0
         self.setFixedSize(QSize(size, size))
+        self._synced = 0.0  # when the live view last redrew it along with a camera frame
         self._timer = QTimer(self, interval=33, timeout=self._tick)
         self._timer.start()
 
     def _tick(self) -> None:
-        self.phase = (self.phase + 0.06) % (2 * math.pi * 10)
+        if time.monotonic() - self._synced > 0.1:  # no camera frames drawing it
+            self.sync(own=True)
+
+    def sync(self, own: bool = False) -> None:
+        """Move on and redraw; the live view calls this with each frame it shows, so a GPU-layer orb
+        is composed with that frame instead of costing a window update of its own (0.42 cores)."""
+        if not own:
+            self._synced = time.monotonic()
+        self.phase = (time.monotonic() * 1.8) % (2 * math.pi * 10)
         self.update()
 
-    def paintEvent(self, _e) -> None:  # noqa: N802
+    def draw(self, p: QPainter) -> None:
         base = QColor(STATES.get(self.state, ("", C["dim"]))[1])
         if self.state in ("IDLE", "LOADING"):
             base = QColor("#4A4743")
-        p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         c = QPointF(self.width() / 2, self.height() / 2)
         r = min(self.width(), self.height()) * 0.30
@@ -576,7 +677,27 @@ class StateOrb(QWidget):
             sweep.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.setBrush(QBrush(sweep))
             p.drawEllipse(c, r, r)
+
+
+class StateOrb(_Orb, QWidget):
+    """The orb as a plain widget (the mini window)."""
+
+    def __init__(self, size: int = 150) -> None:
+        QWidget.__init__(self)
+        self._setup(size)
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        self.draw(p)
         p.end()
+
+
+class GlStateOrb(_Orb, GlLayer):
+    """The orb over the main window's panel, drawn by the GPU (see GlLayer)."""
+
+    def __init__(self, size: int = 150) -> None:
+        GlLayer.__init__(self)
+        self._setup(size)
 
 
 class MiniWindow(QWidget):
@@ -741,12 +862,21 @@ class MainWindow(QMainWindow):
 
     # ----------------------------------------------------------------- layout
     def _build(self) -> None:
-        root = QWidget()
-        outer = QVBoxLayout(root)
-        outer.setContentsMargins(14, 12, 14, 8)
-        outer.setSpacing(10)
+        # The camera fills the window; everything else lies over it on translucent panels.
+        self.view = ZoomView("카메라 준비 중")
+        self.view.setToolTip("휠: 확대·축소 · 끌기: 옮기기 · 두 번 클릭: 전체 화면\n"
+                             "말로도 됩니다: \"확대해\", \"보드 확대해\", \"세 배 확대\", \"원래대로\"")
+        self.view.wheel.connect(self._view_wheel)
+        self.view.drag.connect(self._view_drag)
+        self.view.reset.connect(self._view_reset)
+        self.view.setMinimumSize(QSize(640, 400))
+        self.view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setCentralWidget(self.view)
 
-        bar = QHBoxLayout()
+        # ---- top: project
+        self.top_bar = Glass(self.view, "GlassBar")
+        bar = QHBoxLayout(self.top_bar)
+        bar.setContentsMargins(18, 8, 14, 8)
         bar.setSpacing(8)
         bar.addWidget(QLabel("TORTI", objectName="Wordmark"))
         bar.addSpacing(14)
@@ -754,16 +884,23 @@ class MainWindow(QMainWindow):
         self.project_box = QComboBox(minimumWidth=230)
         self.project_box.activated.connect(self._project_chosen)
         bar.addWidget(self.project_box)
-        self.btn_new = QPushButton("새 작업", clicked=self._new_project)
-        self.btn_clone = QPushButton("GitHub에서 이어서", clicked=self._clone_project)
-        self.btn_folder = QPushButton("폴더 열기", clicked=self._open_folder)
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        self.btn_new = menu.addAction("새 작업", self._new_project)
+        self.btn_clone = menu.addAction("GitHub에서 이어서", self._clone_project)
+        self.btn_folder = menu.addAction("폴더 열기", self._open_folder)
         self.btn_folder.setToolTip("쓰던 작업 폴더(Claude Code 프로젝트 포함)를 열어 이어서 하기. 다시 열면 지난 대화가 이어져요")
-        self.btn_reveal = QPushButton("탐색기", clicked=self._reveal)
+        self.btn_reveal = menu.addAction("탐색기에서 보기", self._reveal)
         self.btn_reveal.setToolTip("지금 작업 폴더를 탐색기에서 보기")
-        self.btn_sync = QPushButton("동기화", clicked=lambda: self._bg(self.engine.sync))
-        for b in (self.btn_new, self.btn_clone, self.btn_folder, self.btn_reveal, self.btn_sync):
-            bar.addWidget(b)
-        bar.addStretch(1)
+        menu.addSeparator()
+        self.btn_sync = menu.addAction("동기화", lambda: self._bg(self.engine.sync))
+        self.btn_reanalyze = menu.addAction("작업 다시 분석", lambda: self._bg(self.engine.reanalyze))
+        self.btn_project_menu = QPushButton("작업 ▾")
+        self.btn_project_menu.setMenu(menu)
+        bar.addWidget(self.btn_project_menu)
+        bar.addSpacing(10)
+        self.status = StatusLine()
+        bar.addWidget(self.status, 1)
         self.domain_chip = QLabel("", objectName="Chip")
         self.mood_chip = QLabel("", objectName="Chip")
         self.session_chip = QLabel("", objectName="Chip")
@@ -776,76 +913,20 @@ class MainWindow(QMainWindow):
         self.btn_mini = QPushButton("미니 창", clicked=self.enter_mini)
         self.btn_mini.setToolTip("작은 창으로 줄여 다른 창 위에 띄워 두기 (펌웨어 짤 때)")
         bar.addWidget(self.btn_mini)
-        outer.addLayout(bar)
 
-        split = QSplitter(Qt.Horizontal)
-        split.setHandleWidth(12)
-
-        left = QFrame(objectName="Panel")
-        lv = QVBoxLayout(left)
-        lv.setContentsMargins(10, 10, 10, 10)
-        lv.setSpacing(8)
-        self.view = ZoomView("카메라 준비 중", alignment=Qt.AlignCenter)
-        self.view.setToolTip("휠: 확대·축소 · 끌기: 옮기기 · 두 번 클릭: 전체 화면\n"
-                             "말로도 됩니다: \"확대해\", \"보드 확대해\", \"세 배 확대\", \"원래대로\"")
-        self.view.wheel.connect(self._view_wheel)
-        self.view.drag.connect(self._view_drag)
-        self.view.reset.connect(self._view_reset)
-        self.view.setMinimumSize(QSize(480, 270))
-        self.view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.view.setStyleSheet(f"background:{C['ink']}; border-radius:10px; color:{C['faint']};")
-        lv.addWidget(self.view, 1)
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        row.addWidget(mini_label("MIC"))
-        self.mic_meter = DotMeter(22)
-        row.addWidget(self.mic_meter, 1)
-        row.addSpacing(10)
-        row.addWidget(mini_label("PHOTO"))
-        self.image_mode = QComboBox()
-        for key, label in (("auto", "자동 (이거·방금·어디)"), ("always", "항상 보내기"), ("never", "보내지 않기")):
-            self.image_mode.addItem(label, key)
-        self.image_mode.setCurrentIndex(max(0, self.image_mode.findData(self.settings.image)))
-        self.image_mode.currentIndexChanged.connect(self._image_mode_changed)
-        row.addWidget(self.image_mode)
-        row.addSpacing(10)
-        row.addWidget(mini_label("ZOOM"))
-        for label, tip, fn in (("−", "축소", lambda: self._zoom_step(0.5)),
-                               ("+", "확대 (휠로도 됩니다)", lambda: self._zoom_step(2.0)),
-                               ("1×", "전체 화면 (두 번 클릭으로도 됩니다)", self._view_reset)):
-            b = QPushButton(label, clicked=fn, objectName="Key")
-            b.setToolTip(tip)
-            b.setFixedWidth(38)
-            row.addWidget(b)
-        self.btn_rotate = QPushButton("⟳", clicked=self._rotate_view, objectName="Key")
-        self.btn_rotate.setToolTip("화면 돌리기 (누를 때마다 90도). 카메라가 맞은편에서 보면 두 번 = 180도\n"
-                                   "말로도 됩니다: \"화면 뒤집어\"")
-        self.btn_rotate.setFixedWidth(38)
-        row.addWidget(self.btn_rotate)
-        row.addSpacing(10)
-        self.btn_ref = QPushButton("자료 띄우기", clicked=self._open_reference)
-        self.btn_ref.setToolTip("회로도·핀배치·도면 이미지를 띄우면 질문과 위치 표시가 그 자료 기준으로 바뀝니다")
-        self.btn_live = QPushButton("실시간 보기", clicked=self._back_to_live)
-        self.btn_focus = QPushButton("크게 보기", checkable=True)
-        self.btn_focus.setToolTip("오른쪽 패널을 접고 카메라를 크게 (F11). 상태는 화면 테두리 빛으로 보입니다")
-        self.btn_focus.toggled.connect(self._toggle_focus)
-        for b in (self.btn_ref, self.btn_live, self.btn_focus):
-            row.addWidget(b)
-        lv.addLayout(row)
-        split.addWidget(left)
-
-        right = QFrame(objectName="Panel")
+        # ---- right: voice state, NOW/NEXT, conversation and the other tabs
+        right = Glass(self.view)
         self.right = right
         rv = QVBoxLayout(right)
-        rv.setContentsMargins(14, 12, 14, 10)
+        rv.setContentsMargins(14, 12, 14, 12)
         rv.setSpacing(10)
         top = QHBoxLayout()
-        self.orb = StateOrb(128)
+        top.setSpacing(10)
+        self.orb = GlStateOrb(76)
         top.addWidget(self.orb)
         sv = QVBoxLayout()
-        sv.setSpacing(2)
+        sv.setSpacing(1)
         sv.addStretch(1)
-        sv.addWidget(mini_label("VOICE"))
         self.state_text = QLabel("준비 중", objectName="StateText")
         self.state_hint = QLabel("음성 인식 모델과 장치를 불러오는 중", objectName="Hint", wordWrap=True)
         sv.addWidget(self.state_text)
@@ -859,10 +940,13 @@ class MainWindow(QMainWindow):
         sv.addWidget(self.wake_box)
         sv.addStretch(1)
         top.addLayout(sv, 1)
+        fold = QPushButton("접기  ›", objectName="Fold", clicked=lambda: self._show_chat(False))
+        fold.setToolTip("대화 패널 접기 · 말로: \"대화창 숨겨\"")
+        top.addWidget(fold, 0, Qt.AlignTop)
         rv.addLayout(top)
 
         # NOW / NEXT: readable at a glance from the workbench (HUDWAY idea)
-        card = QFrame(objectName="Card")
+        card = Glass(right, "GlassCard")
         cl = QVBoxLayout(card)
         cl.setContentsMargins(14, 10, 14, 12)
         cl.setSpacing(3)
@@ -887,21 +971,29 @@ class MainWindow(QMainWindow):
         chat_tab = QWidget()
         cv = QVBoxLayout(chat_tab)
         cv.setContentsMargins(0, 6, 0, 0)
+        cv.setSpacing(6)
         self.chat = QTextBrowser(openExternalLinks=True)
+        self.chat.setStyleSheet(f"font-size: 11pt; color: {C['text']};")
         cv.addWidget(self.chat, 1)
         inp = QHBoxLayout()
         self.input = QLineEdit(placeholderText="말하기 어려우면 여기에 입력 (Enter)")
         self.input.returnPressed.connect(self._send_text)
         self.btn_send = QPushButton("보내기", clicked=self._send_text)
+        inp.addWidget(self.input, 1)
+        inp.addWidget(self.btn_send)
+        cv.addLayout(inp)
+        opts = QHBoxLayout()
         self.speak_text = QCheckBox("소리로도 답")
         self.speak_text.setChecked(self.settings.text_speaks)
         self.speak_text.toggled.connect(lambda on: setattr(self.settings, "text_speaks", on))
         self.btn_session = QPushButton("세션…", clicked=self._choose_session)
         self.btn_session.setToolTip("이 작업 폴더에서 쓰던 Claude Code 세션을 불러와 이어서 대화")
-        inp.addWidget(self.input, 1)
-        for w in (self.btn_send, self.speak_text, self.btn_session):
-            inp.addWidget(w)
-        cv.addLayout(inp)
+        self.btn_newchat = QPushButton("새 대화", clicked=lambda: self._bg(self.engine.new_conversation))
+        opts.addWidget(self.speak_text)
+        opts.addStretch(1)
+        opts.addWidget(self.btn_session)
+        opts.addWidget(self.btn_newchat)
+        cv.addLayout(opts)
         self.brief_view = QTextBrowser()
         self.log_view = QTextBrowser()
         self.log_view.setStyleSheet(f"font-family: Consolas, 'D2Coding', monospace; font-size: 9pt; color:{C['dim']};")
@@ -938,29 +1030,113 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.log_view, "로그")
         self.tabs.addTab(self._settings_tab(), "설정")
         rv.addWidget(self.tabs, 1)
-        split.addWidget(right)
-        split.setSizes([840, 560])
-        outer.addWidget(split, 1)
 
-        controls = QHBoxLayout()
-        controls.setSpacing(8)
-        self.btn_talk = QPushButton(f"누르고 말하기        {self.settings.hotkey.upper()}  ·  페달", objectName="Talk")
+        # ---- bottom: talk, then the view controls
+        self.bottom_bar = Glass(self.view, "GlassBar")
+        row = QHBoxLayout(self.bottom_bar)
+        row.setContentsMargins(14, 10, 14, 10)
+        row.setSpacing(6)
+        self.btn_talk = QPushButton(f"누르고 말하기     {self.settings.hotkey.upper()} · 페달", objectName="Talk")
+        self.btn_talk.setMinimumWidth(300)
         self.btn_talk.pressed.connect(self.engine.press)
         self.btn_talk.released.connect(self.engine.release)
+        row.addWidget(self.btn_talk)
         self.btn_stop = QPushButton("멈춤", clicked=lambda: self.engine.run_command("stop", "버튼"))
         self.btn_repeat = QPushButton("다시 말해줘", clicked=lambda: self.engine.run_command("repeat", "버튼"))
-        self.btn_newchat = QPushButton("새 대화", clicked=lambda: self._bg(self.engine.new_conversation))
-        self.btn_reanalyze = QPushButton("작업 다시 분석", clicked=lambda: self._bg(self.engine.reanalyze))
-        controls.addWidget(self.btn_talk, 1)
-        for b in (self.btn_stop, self.btn_repeat, self.btn_newchat, self.btn_reanalyze):
-            controls.addWidget(b)
-        outer.addLayout(controls)
-        self.setCentralWidget(root)
+        row.addWidget(self.btn_stop)
+        row.addWidget(self.btn_repeat)
+        row.addSpacing(14)
+        row.addWidget(mini_label("MIC"))
+        self.mic_meter = DotMeter(18)
+        row.addWidget(self.mic_meter)
+        row.addStretch(1)
+        row.addWidget(mini_label("PHOTO"))
+        self.image_mode = QComboBox()
+        for key, label in (("auto", "자동 (이거·방금·어디)"), ("always", "항상 보내기"), ("never", "보내지 않기")):
+            self.image_mode.addItem(label, key)
+        self.image_mode.setCurrentIndex(max(0, self.image_mode.findData(self.settings.image)))
+        self.image_mode.currentIndexChanged.connect(self._image_mode_changed)
+        row.addWidget(self.image_mode)
+        row.addSpacing(10)
+        row.addWidget(mini_label("ZOOM"))
+        for label, tip, fn in (("−", "축소", lambda: self._zoom_step(0.5)),
+                               ("+", "확대 (휠로도 됩니다)", lambda: self._zoom_step(2.0)),
+                               ("1×", "전체 화면 (두 번 클릭으로도 됩니다)", self._view_reset)):
+            b = QPushButton(label, clicked=fn, objectName="Key")
+            b.setToolTip(tip)
+            b.setFixedWidth(38)
+            row.addWidget(b)
+        self.btn_rotate = QPushButton("⟳", clicked=self._rotate_view, objectName="Key")
+        self.btn_rotate.setToolTip("화면 돌리기 (누를 때마다 90도). 카메라가 맞은편에서 보면 두 번 = 180도\n"
+                                   "말로도 됩니다: \"화면 뒤집어\"")
+        self.btn_rotate.setFixedWidth(38)
+        row.addWidget(self.btn_rotate)
+        row.addSpacing(10)
+        self.btn_ref = QPushButton("자료 띄우기", clicked=self._open_reference)
+        self.btn_ref.setToolTip("회로도·핀배치·도면 이미지를 띄우면 질문과 위치 표시가 그 자료 기준으로 바뀝니다")
+        self.btn_live = QPushButton("실시간 보기", clicked=self._back_to_live)
+        self.btn_focus = QPushButton("패널 숨기기", checkable=True)
+        self.btn_focus.setToolTip("위쪽 막대와 대화 패널을 숨기고 카메라만 (F11). 상태는 화면 테두리 빛으로 보입니다")
+        self.btn_focus.toggled.connect(self._toggle_focus)
+        for b in (self.btn_ref, self.btn_live, self.btn_focus):
+            row.addWidget(b)
+
+        self.chat_handle = QPushButton("‹  대화", self.view, objectName="Handle", clicked=lambda: self._show_chat(True))
+        self.chat_handle.setToolTip("대화 패널 펼치기 · 말로: \"대화창 보여줘\"")
+        self.chat_handle.hide()
+        self._unread = False
+        self._show_chat(not self.settings.chat_hidden, save=False)
+        self.view.installEventFilter(self)  # resize -> lay the panels out again
         self._ui_ready(False)
-        self.statusBar().showMessage("시작 중…")
+        self.status.showMessage("시작 중…")
         self._refresh_projects()
         self._render_chat()
         self._render_brief(None)
+
+    def eventFilter(self, obj, e) -> bool:  # noqa: N802 - Qt override
+        if obj is self.view and e.type() == QEvent.Resize:
+            self._place_panels()
+        return super().eventFilter(obj, e)
+
+    def _place_panels(self) -> None:
+        """Lay the panels over the view; tell the view what they cover (for its pills and minimap)."""
+        w, h, m = self.view.width(), self.view.height(), 14
+        top = self.top_bar.sizeHint().height() if self.top_bar.isVisibleTo(self.view) else 0
+        bottom = self.bottom_bar.sizeHint().height()
+        self.top_bar.setGeometry(0, 0, w, top)
+        self.bottom_bar.setGeometry(0, h - bottom, w, bottom)
+        side = 0
+        if self.right.isVisibleTo(self.view):
+            side = int(min(max(w * 0.3, 400), 640))
+            self.right.setGeometry(w - side - m, top + m, side, max(200, h - top - bottom - 2 * m))
+            side += m
+        if self.chat_handle.isVisibleTo(self.view):
+            self.chat_handle.adjustSize()
+            self.chat_handle.move(w - self.chat_handle.width(), top + m)
+            self.chat_handle.raise_()
+        self.view.insets = (0.0, float(top), float(side), float(bottom))
+        self.view.update()
+
+    def _show_chat(self, on: bool, save: bool = True) -> None:
+        """Unfold or fold the conversation panel (button, the handle, or "대화창 숨겨/보여줘")."""
+        self.settings.chat_hidden = not on
+        if save:
+            self.settings.save()
+        focus = self.btn_focus.isChecked()
+        self.right.setVisible(on and not focus)
+        self.chat_handle.setVisible(not on and not focus)
+        if on:
+            self._unread = False
+        self._mark_unread()
+        self._place_panels()
+
+    def _mark_unread(self) -> None:
+        """A dot on the handle while folded and something new was said."""
+        self.chat_handle.setText("‹  대화  ●" if self._unread else "‹  대화")
+        self.chat_handle.setStyleSheet(f"color: {C['accent']};" if self._unread else "")
+        if self.chat_handle.isVisible():
+            self.chat_handle.adjustSize()
+            self.chat_handle.move(self.view.width() - self.chat_handle.width(), self.chat_handle.y())
 
     def _ui_ready(self, on: bool) -> None:
         for w in (self.btn_talk, self.btn_stop, self.btn_repeat, self.btn_newchat, self.btn_reanalyze,
@@ -1049,8 +1225,12 @@ class MainWindow(QMainWindow):
         self._show()
 
     def _toggle_focus(self, on: bool) -> None:
-        """Camera large: the right panel folds away; the state stays visible as the light around the view."""
-        self.right.setVisible(not on)
+        """Camera only: the top bar and side panel fold away; the state stays visible as the light
+        around the view, talking and the view controls stay at the bottom."""
+        self.right.setVisible(not on and not self.settings.chat_hidden)
+        self.chat_handle.setVisible(not on and self.settings.chat_hidden)
+        self.top_bar.setVisible(not on)
+        self._place_panels()
 
     def _quit(self) -> None:
         self.quitting = True
@@ -1083,7 +1263,7 @@ class MainWindow(QMainWindow):
 
     def _switch(self, **kwargs) -> None:
         """Open a project at any time (a running answer is cut off); analysis shows on the orb."""
-        self.statusBar().showMessage("작업 여는 중… 처음 여는 폴더는 분석에 10초쯤 걸려요", 8000)
+        self.status.showMessage("작업 여는 중… 처음 여는 폴더는 분석에 10초쯤 걸려요", 8000)
         self._bg(self.engine.switch_project, **kwargs)
 
     def _reveal(self) -> None:
@@ -1093,7 +1273,7 @@ class MainWindow(QMainWindow):
         if self.engine.project:
             os.startfile(str(self.engine.project.root))  # noqa: S606 - local folder the user opened
         else:
-            self.statusBar().showMessage("열린 작업이 없어요. 먼저 작업을 고르거나 폴더를 여세요", 5000)
+            self.status.showMessage("열린 작업이 없어요. 먼저 작업을 고르거나 폴더를 여세요", 5000)
 
     def _refresh_projects(self, current: str | None = None) -> None:
         self.project_box.blockSignals(True)
@@ -1168,7 +1348,7 @@ class MainWindow(QMainWindow):
     def _update_view(self) -> None:
         if self.ready and hasattr(self.engine, "rec"):
             db = 20 * math.log10(max(self.engine.rec.level, 1e-6))
-            self.mic_meter.set_level((db + 60) / 50)
+            self.mic_meter.set_level((db + 60) / 50, now=self._live_target is None)
             self.orb.level = self.mini.orb.level = max(0.0, min(1.0, (db + 50) / 35))
         self._live_target = self._update_picture()  # one assignment: the render thread reads it
 
@@ -1226,7 +1406,8 @@ class MainWindow(QMainWindow):
                 img, stretch = preview_qimage(zoom.crop(full), target[0], target[1])
                 if zoom.active:
                     reuse = thumb if 0 <= frame_id - thumb_frame < 4 else None
-                    used = draw_zoom_hud(qimage_array(img), full, zoom.rect(), zoom.factor, reuse)
+                    used = draw_zoom_hud(qimage_array(img), full, zoom.rect(), zoom.factor, reuse,
+                                         self._open_area(img, target), left=True)
                     if used is not reuse:
                         thumb, thumb_frame = used, frame_id
             except Exception as e:  # noqa: BLE001 - one bad frame must not end the live view
@@ -1244,6 +1425,19 @@ class MainWindow(QMainWindow):
             self._rendered = (frame_id, img, target[2] / stretch, time.perf_counter() - t0, track)
             self.frame_ready.emit()
 
+    def _open_area(self, img: QImage, target: tuple[float, float, float]) -> tuple[float, float, float, float]:
+        """The part of the picture not under a panel, as fractions of the picture (render thread)."""
+        w, h = target[0] / target[2], target[1] / target[2]  # the view in widget units
+        aspect = img.width() / max(img.height(), 1)
+        ih = min(h, w / aspect)
+        iw = ih * aspect
+        ox, oy = (w - iw) / 2, (h - ih) / 2
+        left, top, right, bottom = self.view.insets
+
+        def frac(v: float) -> float:
+            return min(max(v, 0.0), 1.0)
+        return (frac((left - ox) / iw), frac((top - oy) / ih), frac((w - right - ox) / iw), frac((h - bottom - oy) / ih))
+
     def _show_live(self) -> None:
         """GUI thread: put the newest rendered camera picture on screen."""
         r, v = self._rendered, self.view
@@ -1255,6 +1449,9 @@ class MainWindow(QMainWindow):
         pm = QPixmap.fromImage(img)
         pm.setDevicePixelRatio(dpr)
         v.setPixmap(pm, track)
+        if self.orb.isVisible():
+            self.orb.sync()  # drawn in the same window update as the frame (see GlLayer)
+        self.mic_meter.flush()
         if self._view_stats is not None:
             st = self._view_stats
             st[0] += 1
@@ -1333,7 +1530,7 @@ class MainWindow(QMainWindow):
             self._ui_ready(True)
             if self.engine.camera is None:
                 self.view.setText("카메라 미리보기 꺼짐" if not self.preview_enabled else "카메라 없음 · 사진 없이 대화")
-            self.statusBar().showMessage(
+            self.status.showMessage(
                 f"STT {self.engine.stt.device.upper()} · {self.engine.stt.model_name} · 대화 {self.settings.model}")
             self.entries.append({"role": "torti", "text": data["greeting"], "meta": "인사"})
             self._render_chat()
@@ -1412,14 +1609,16 @@ class MainWindow(QMainWindow):
             parts = [f"{name} {lat[key]}ms" for key, name in
                      (("stt", "STT"), ("cli_first_token", "첫 토큰"), ("speech_end_to_first_audio", "말 끝→첫 음성"))
                      if lat.get(key) is not None]
-            self.statusBar().showMessage(" · ".join(parts + [f"모델 {data.get('model')}"]))
+            self.status.showMessage(" · ".join(parts + [f"모델 {data.get('model')}"]))
         elif kind == "command":
+            if data["cmd"] in ("hide_chat", "show_chat"):
+                self._show_chat(data["cmd"] == "show_chat")
             self.entries.append({"role": "cmd", "text": f"{data['cmd']} · {data['text']}", "meta": "명령"})
             self._render_chat()
         elif kind == "voice":
-            self.statusBar().showMessage(f"목소리: {data['label']} (다음에 켤 때도 유지)", 5000)
+            self.status.showMessage(f"목소리: {data['label']} (다음에 켤 때도 유지)", 5000)
         elif kind == "rotate":
-            self.statusBar().showMessage(f"화면 회전 {data['degrees']}도 (다음에 켤 때도 유지)", 5000)
+            self.status.showMessage(f"화면 회전 {data['degrees']}도 (다음에 켤 때도 유지)", 5000)
         elif kind == "zoom":  # voice zoom or self-zoom: show the live, zoomed view
             self.visual = None
             self._caption(None)
@@ -1452,9 +1651,9 @@ class MainWindow(QMainWindow):
                 self._set_sync_chip("동기화됨", C["mint"])
             else:
                 self._set_sync_chip("동기화 실패", C["red"])
-                self.statusBar().showMessage(data.get("message", "")[-200:], 8000)
+                self.status.showMessage(data.get("message", "")[-200:], 8000)
         elif kind in ("error", "fatal"):
-            self.statusBar().showMessage(f"오류: {data['text']}", 10000)
+            self.status.showMessage(f"오류: {data['text']}", 10000)
             self.log_view.append(f"<span style='color:{C['red']}'>오류: {html.escape(data['text'])}</span>")
             if kind == "fatal":
                 self._set_state("ERROR")
@@ -1564,6 +1763,9 @@ class MainWindow(QMainWindow):
         self.sync_chip.show()
 
     def _render_chat(self) -> None:
+        if hasattr(self, "chat_handle") and self.settings.chat_hidden and self.entries:
+            self._unread = self._unread or self.entries[-1]["role"] == "torti"
+            self._mark_unread()
         parts = []
         for e in self.entries:
             text = html.escape(e["text"]).replace("\n", "<br>")
@@ -1571,13 +1773,13 @@ class MainWindow(QMainWindow):
             if e["role"] == "me":
                 parts.append(
                     "<table width='100%' cellspacing='0' cellpadding='0'><tr><td width='22%'></td>"
-                    "<td style='background:#2B1D14; padding:9px 12px;'>"
-                    f"<span style='color:#FFB27D; font-size:8pt;'>나 · {meta}</span><br>{text}</td></tr></table>")
+                    "<td style='background:rgba(74, 38, 14, 225); padding:10px 13px;'>"
+                    f"<span style='color:#FFB27D; font-size:8.5pt;'>나 · {meta}</span><br>{text}</td></tr></table>")
             elif e["role"] == "torti":
                 parts.append(
                     "<table width='100%' cellspacing='0' cellpadding='0'><tr>"
-                    f"<td style='background:{C['card']}; padding:9px 12px;'>"
-                    f"<span style='color:{C['mint']}; font-size:8pt;'>토르티{' · ' + meta if meta else ''}</span><br>"
+                    "<td style='background:rgba(34, 34, 37, 225); padding:10px 13px;'>"
+                    f"<span style='color:{C['mint']}; font-size:8.5pt;'>토르티{' · ' + meta if meta else ''}</span><br>"
                     f"{text}</td><td width='22%'></td></tr></table>")
             else:
                 parts.append(f"<p align='center' style='color:{C['dim']}; font-size:8pt;'>"
