@@ -236,14 +236,17 @@ class ZoomView(QLabel):
         self._ko_bold = QFont(self._ko)
         self._ko_bold.setBold(True)
         self._pm: QPixmap | None = None  # the picture shown; drawn here, not by QLabel (see setPixmap)
+        self.track: tuple[tuple[float, float, float, float], str] | None = None  # (box in the picture, label)
 
-    def setPixmap(self, pm: QPixmap) -> None:  # noqa: N802 - Qt override
+    def setPixmap(self, pm: QPixmap, track=None) -> None:  # noqa: N802 - Qt override
         """Show a picture; it is drawn by paintEvent. QLabel.setPixmap would re-lay out the window on
         every call (60 times a second for the live view) and keep the picture as a QIcon, which drops
-        a device pixel ratio other than the screen's (a picture the view stretches)."""
+        a device pixel ratio other than the screen's (a picture the view stretches).
+        ``track``: the part being followed on this (live) picture, see ``_track``."""
         if self.text():
             QLabel.setText(self, "")  # a message ("카메라 다시 연결하는 중…") gives way to the picture
         self._pm = pm
+        self.track = track
         self.update()
 
     def setText(self, text: str) -> None:  # noqa: N802 - Qt override
@@ -276,6 +279,8 @@ class ZoomView(QLabel):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        if self.track:
+            self._track(p, r)
         self._edge(p, r)
         x = r.left() + 12
         if self.source:
@@ -292,6 +297,28 @@ class ZoomView(QLabel):
         if self.banner and time.monotonic() < self.banner_until:
             self._banner(p, r)
         p.end()
+
+    def _track(self, p: QPainter, r: QRectF) -> None:
+        """The followed part: an outline with its name. Nothing while it is lost (being searched for)."""
+        (x1, y1, x2, y2), label = self.track
+        box = QRectF(r.left() + x1 * r.width(), r.top() + y1 * r.height(),
+                     (x2 - x1) * r.width(), (y2 - y1) * r.height()).intersected(r)
+        if box.isEmpty():
+            return
+        color = QColor(C["mint"])
+        p.setPen(QPen(color, 2.5))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(box, 6, 6)
+        text = label
+        fm = QFontMetricsF(self._ko_bold)
+        tag = QRectF(box.left(), 0, fm.horizontalAdvance(text) + 16, fm.height() + 6)
+        tag.moveTop(box.top() - tag.height() - 3 if box.top() - tag.height() - 3 > r.top() else box.bottom() + 3)
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawRoundedRect(tag, 5, 5)
+        p.setFont(self._ko_bold)
+        p.setPen(QColor("#111318"))
+        p.drawText(tag, Qt.AlignCenter, text)
 
     def _edge(self, p: QPainter, r: QRectF) -> None:
         """State as a thin light around the picture (seen from the corner of the eye while working)."""
@@ -699,7 +726,7 @@ class MainWindow(QMainWindow):
         # The live view shows every camera frame (60 fps, like the official app). A render thread
         # prepares each picture; the GUI thread only puts it on screen (_show_live).
         self._live_target: tuple[float, float, float] | None = None  # (w, h, dpr) while live is shown
-        self._rendered: tuple[int, QImage, float, float] | None = None  # (frame_id, picture, dpr, ms)
+        self._rendered: tuple | None = None  # (frame_id, picture, dpr, render s, track outline)
         self._rendering = True
         # OpenCV's worker pool spins between calls: fed 60 frames a second it used 0.47 cores (11
         # threads) for work one thread does in a few ms. Torti's other OpenCV work is small.
@@ -1207,8 +1234,14 @@ class MainWindow(QMainWindow):
                     print(f"[view] render failed: {e!r}", file=sys.stderr, flush=True)
                     warned = True
                 continue
+            follower = self.engine.follower
+            tr = follower.track if follower and follower.active else None
+            track = None
+            if tr and not tr.lost:  # in this picture's coordinates, so the outline moves with its frame
+                v = zoom.full_to_view(tr.box)
+                track = (v, tr.label) if v else None
             # pixmap pixels per widget unit: the screen's ratio, less when the view stretches the picture
-            self._rendered = (frame_id, img, target[2] / stretch, time.perf_counter() - t0)
+            self._rendered = (frame_id, img, target[2] / stretch, time.perf_counter() - t0, track)
             self.frame_ready.emit()
 
     def _show_live(self) -> None:
@@ -1216,12 +1249,12 @@ class MainWindow(QMainWindow):
         r, v = self._rendered, self.view
         if r is None or self._live_target is None or r[0] == self._drawn_frame:
             return
-        frame_id, img, dpr, render_s = r
+        frame_id, img, dpr, render_s, track = r
         t0 = time.perf_counter()
         self._drawn_frame, self._still_key = frame_id, None
         pm = QPixmap.fromImage(img)
         pm.setDevicePixelRatio(dpr)
-        v.setPixmap(pm)
+        v.setPixmap(pm, track)
         if self._view_stats is not None:
             st = self._view_stats
             st[0] += 1

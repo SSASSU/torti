@@ -79,6 +79,29 @@ class Zoom:
         w, h = rx2 - rx1, ry2 - ry1
         return rx1 + box[0] * w, ry1 + box[1] * h, rx1 + box[2] * w, ry1 + box[3] * h
 
+    def full_to_view(self, box: tuple[float, float, float, float],
+                     rect: tuple[float, float, float, float] | None = None) -> tuple[float, float, float, float] | None:
+        """A full-frame box -> view fractions (may reach outside 0..1); None when not in the view."""
+        rx1, ry1, rx2, ry2 = rect or self.rect()
+        w, h = rx2 - rx1, ry2 - ry1
+        v = ((box[0] - rx1) / w, (box[1] - ry1) / h, (box[2] - rx1) / w, (box[3] - ry1) / h)
+        return v if v[2] > 0 and v[3] > 0 and v[0] < 1 and v[1] < 1 else None
+
+    def follow(self, box: tuple[float, float, float, float], keep: float = 0.25, step: float = 0.3) -> bool:
+        """Zoomed in: move the view toward a tracked box once its center leaves the middle of the view
+        (``keep``: allowed offset from the view center, as a fraction of the view), easing by ``step``
+        per call so the picture glides instead of jumping. True if the view moved."""
+        if not self.active:
+            return False
+        bx, by = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        s = 1 / self.factor
+        dx, dy = bx - self.cx, by - self.cy
+        if abs(dx) <= keep * s and abs(dy) <= keep * s:
+            return False
+        old = (self.cx, self.cy)
+        self._set(self.factor, self.cx + dx * step, self.cy + dy * step)
+        return (self.cx, self.cy) != old
+
     def crop(self, frame: np.ndarray) -> np.ndarray:
         if not self.active:
             return frame

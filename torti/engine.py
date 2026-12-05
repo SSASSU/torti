@@ -20,11 +20,11 @@ from typing import Callable
 from .audio import Recorder, Utterance, find_device
 from .brief import Brief, analyze, load_cached
 from .camera import Camera, encode_jpeg, jpeg_size, read_image
-from .closeup import Inspector, Zoom, average_still, for_model, needs_close_look
+from .closeup import Inspector, Zoom, average_still, for_model, needs_close_look, union
 from .claude_cli import BILLING_ENV_VARS, ClaudeCli, check_cli
 from .config import Settings
 from .history import History
-from .intent import match_approval, match_command, match_note, match_zoom, needs_image
+from .intent import match_approval, match_command, match_note, match_track, match_zoom, needs_image
 from .paths import data_dir, history_dir, workspace_dir
 from .project import Project, gh_available, load_state, save_state
 from .prompts import build_system_prompt
@@ -33,6 +33,7 @@ from .sounds import Earcons
 from .speech_text import SentenceSplitter, speakable, times_ko
 from .stt import DEFAULT_PROMPT, WhisperStt
 from . import tts_neural, voices
+from .track import Follower, Track
 from .tts import SapiTts
 from .visual import Pointer, TagFilter, wants_pointing
 from .wake import WakeListener, strip_wake
@@ -83,6 +84,8 @@ class Engine:
         self.zoom = Zoom()  # what part of the camera frame is shown, sent and pointed at
         self.last_marks: tuple[float, list[tuple[float, float, float, float]]] | None = None  # full-frame boxes
         self.last_photo_at = 0.0  # when the camera photo was last sent (short follow-ups get one too)
+        self.follower: Follower | None = None  # follows a part Claude found, while asked (FR-89a)
+        self.track_query = ""  # what was asked for, to find it again when the tracker loses it
         self.session: SessionInfo | None = None  # a resumed Claude Code session, if any
         self.wake: WakeListener | None = None  # listens for "토르티, …" while idle (settings.wake)
         self.sync_lock = threading.Lock()
@@ -486,6 +489,8 @@ class Engine:
             self.inspector.pointer.stop()
         if self.worker:
             self.worker.close()
+        if self.follower:
+            self.follower.stop()
         if self.project:
             self.sync(announce=False)  # FR-55: push the day's log on exit
         if self.camera:
@@ -606,6 +611,10 @@ class Engine:
         if zoom:
             self.zoom_command(*zoom, text=text)
             return
+        track = match_track(text)  # before commands: "추적 그만" ends tracking, not the answer
+        if track:
+            self.track_command(*track, text=text)
+            return
         if self.worker and self.worker.pending:
             reply = match_approval(text, time.monotonic() - self.approval_asked_at < 120)
             if reply:
@@ -628,6 +637,13 @@ class Engine:
         ask = text
         if jpeg and source == "사진" and self.zoom.active:
             ask = f"[{times_ko(self.zoom.factor)} 확대한 화면: 책상 일부만 보인다]\n{text}"
+        tracked = self._tracked()
+        if jpeg and source == "사진" and tracked:
+            v = self.zoom.full_to_view(tracked.box, view_rect)
+            if v:
+                where = ", ".join(str(round(min(max(x, 0.0), 1.0) * 1000)) for x in v)
+                ask = (f"[화면에서 따라가는 것: '{tracked.label}', 사진 속 위치 {where} (0~1000). "
+                       f"'이거'가 무엇인지 분명하지 않으면 이것일 수 있다]\n{ask}")
         if not jpeg and needs_image(text, "auto"):  # seems to be about what's in front of the camera
             ask = (f"[사진 없음: {self._no_photo_reason(shot)} 질문이 눈앞의 작업을 봐야 하는 것이면 "
                    f"볼 수 없다고만 하지 말고 이유와 방법을 한 문장으로 알려 준다. 사진 없이 답할 수 있으면 그냥 답한다.]\n{text}")
@@ -797,6 +813,7 @@ class Engine:
         if self.camera is not None:
             self.camera.rotate = new
         self.last_marks = None  # boxes on the old picture
+        self._stop_track("화면 회전")
         if self.zoom.active:
             self.zoom.reset()
             self.zoom_changed("화면 회전")
@@ -819,24 +836,24 @@ class Engine:
 
     def _locate_zoom(self, target: str) -> bool:
         """Find ``target`` on the whole frame with the precise model and zoom the view onto it."""
-        box = self._find(target)
-        if box:
-            self.zoom.to_box(box)
+        found = self._find(target)
+        if found:
+            self.zoom.to_box(found[0])
             self.zoom_changed(target)
-        return box is not None
+        return found is not None
 
-    def _find(self, target: str) -> tuple[float, float, float, float] | None:
-        """Box around ``target`` on the whole camera frame (fractions)."""
+    def _find(self, target: str, why: str = "확대할 곳"):
+        """(box on the whole camera frame as fractions, label, the frame it was found on), or None."""
         full = self.camera.snapshot() if self.camera else None
         if full is None or not self.inspector:
             return None
         try:
             box, secs, label = self.inspector.find(full, f"{target} 위치")
         except Exception as e:  # noqa: BLE001
-            self.log(f"확대할 곳 찾기 실패: {e}")
+            self.log(f"{why} 찾기 실패: {e}")
             return None
-        self.log(f"확대할 곳 '{target}' ({secs:.1f}s): {label or '찾지 못함'}")
-        return box
+        self.log(f"{why} '{target}' ({secs:.1f}s): {label or '찾지 못함'}")
+        return (box, label, full) if box else None
 
     def _close_look(self, frames: list, question: str, target: str | None, turn_id: int):
         """Close-up for the model (closeup.Inspector); shown briefly so the user sees what was looked at."""
@@ -880,6 +897,11 @@ class Engine:
                 self.tts.say(f"{times_ko(self.zoom.factor)}로 확대했어요.")
             else:
                 self.tts.say("화면에서 찾지 못했어요. 카메라 가운데로 옮겨 주세요.")
+        elif self._tracked() and not times and not re.search(r"거기|여기|표시", text):
+            tracked = self._tracked()  # "확대해" while following something: zoom onto it, the view follows
+            self.zoom.to_box(tracked.box)
+            self.zoom_changed(tracked.label)
+            self.tts.say(f"{times_ko(self.zoom.factor)}로 확대했어요.")
         elif (self.last_marks and time.monotonic() - self.last_marks[0] < 180 and not times
               and re.search(r"거기|여기|표시", text)):
             self._zoom_to_boxes(self.last_marks[1], "표시한 곳")
@@ -888,6 +910,108 @@ class Engine:
             self.zoom.zoom_at(times or (self.zoom.factor * 2 if self.zoom.active else 2.0))
             self.zoom_changed("확대")
             self.tts.say(f"{times_ko(self.zoom.factor)}예요.")
+
+    # ------------------------------------------------------------------ tracking (FR-89a)
+    # Seconds after losing the part when Claude is asked where it is. Meanwhile the tracker searches
+    # for it locally (track.Appearance, free); after the last try tracking stops.
+    REFIND_AT = (2.0, 8.0, 18.0, 30.0)
+
+    def _tracked(self) -> Track | None:
+        f = self.follower
+        return f.track if f and f.active else None
+
+    def track_command(self, kind: str, target: str | None, text: str) -> None:
+        """"이 IC 따라가" / "추적 꺼": Claude finds and names the part, Torti follows it on the live view."""
+        self.log(f"음성 명령: 추적 {kind} {target or ''} ({text!r})")
+        self.emit("command", {"cmd": "track", "text": text})
+        if kind == "stop":
+            tracked = self._tracked()
+            if tracked:
+                self._stop_track("추적 꺼")
+                self.tts.say(f"{tracked.label} 추적 껐어요.")
+            else:
+                self.tts.say("따라가는 게 없어요.")
+            return
+        if not self.camera:
+            self.tts.say("카메라가 없어서 따라갈 수 없어요.")
+            return
+        if self.reference:
+            self.tts.say("자료를 닫으면 카메라 화면에서 따라갈 수 있어요.")
+            return
+        if not target:
+            if self.last_marks and time.monotonic() - self.last_marks[0] < 180:
+                full = self.camera.snapshot()
+                if full is not None:
+                    self._start_track(full, union(self.last_marks[1]), "표시한 곳", "")
+                    self.tts.say("표시한 곳을 따라갈게요.")
+                    return
+            self.tts.say("뭘 따라갈까요? 보드 따라가, 처럼 이름을 말해 주세요.")
+            return
+        found = self._find(target, "따라갈 것")
+        if not found:
+            self.tts.say("화면에서 찾지 못했어요. 카메라 가운데로 옮겨 주세요.")
+            return
+        box, label, frame = found
+        self._start_track(frame, box, label or target, target)
+        self.tts.say(f"{label or target} 따라갈게요.")
+
+    def _start_track(self, frame, box, label: str, query: str) -> None:
+        if self.follower is None:
+            self.follower = Follower(self.camera, on_update=self._on_track, on_lost=self._on_track_lost,
+                                     on_found=self._on_track_found)
+        self.track_query = query or label
+        self.follower.start(frame, box, label)
+        self.log(f"추적 시작: '{label}'")
+
+    def _stop_track(self, why: str) -> None:
+        f = self.follower
+        if not f or not f.active:
+            return
+        label = f.track.label if f.track else ""
+        n, cpu, m, search = f.updates, f.cpu_s, f.searches, f.search_cpu_s
+        f.stop()
+        self.log(f"추적 끝 ({why}): '{label}', {n}회 갱신, 1회 CPU {cpu / max(n, 1) * 1000:.1f}ms"
+                 + (f", 다시 찾기 {m}회 1회 CPU {search / m * 1000:.1f}ms" if m else ""))
+
+    def _on_track(self, track: Track) -> None:
+        """Tracker thread, every update: a zoomed view glides along with the part."""
+        if not track.lost and not self.reference:
+            self.zoom.follow(track.box)
+
+    def _on_track_lost(self, track: Track) -> None:
+        self.log(f"추적 놓침: '{track.label}' (점수 {track.score:.2f}), 다시 찾는 중")
+        threading.Thread(target=self._refind, args=(self.follower, track), daemon=True).start()
+
+    def _on_track_found(self, track: Track, score: float) -> None:
+        self.log(f"추적 다시 시작: '{track.label}' (화면에서 다시 찾음, 일치 {score:.2f})")
+
+    def _refind(self, follower: Follower, lost: Track) -> None:
+        """Ask Claude where the lost part is now, now and then, unless the tracker finds it first
+        (it searches by the part's look in between); give up after the last try. ``lost``: the
+        track as it was lost; a newer one means it was found (and maybe lost again: another call)."""
+        label = lost.label
+
+        def still_lost() -> bool:
+            return self.follower is follower and follower.active and follower.track is lost
+
+        t0 = time.monotonic()
+        for at in self.REFIND_AT:
+            while time.monotonic() - t0 < at:
+                if not still_lost():
+                    return
+                time.sleep(0.2)
+            if not still_lost():
+                return
+            self.log(f"추적 로컬 찾기: {follower.searches}회, 최고 일치 {follower.best_match:.2f} (기준 {follower.match_score})")
+            found = self._find(self.track_query, "다시 찾기")
+            if not still_lost():
+                return
+            if found:
+                follower.reseed(found[2], found[0])
+                self.log(f"추적 다시 시작: '{label}' (Claude가 다시 찾음)")
+                return
+        self._stop_track("놓침")
+        self.tts.say(f"{label} 놓쳤어요. 다시 따라가라고 말해 주세요.")
 
     def _point(self, jpeg: bytes, size: tuple[int, int], question: str, source: str,
                view_rect: tuple[float, float, float, float] | None = None) -> None:

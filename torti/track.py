@@ -1,0 +1,270 @@
+"""Object tracking (FR-89a): Claude finds and names a part once, Torti follows it locally.
+
+Only runs while asked ("이 IC 따라가" ... "추적 꺼"), so it costs nothing otherwise.
+The tracker is OpenCV's ViT tracker (0.7 MB model): per frame it looks only at a window around the
+last box, so a 1080p frame costs ~7 ms of one core, no more than a half-size one. Its score drops
+when the part is covered or gone (~0.6 following, ~0.1 lost on a synthetic test); NanoTrack costs
+the same but stays at 0.7-0.99 on a covering hand and follows the hand instead, so it can't tell
+when to ask Claude again. Models are in ``.cache/trackers`` (downloaded once, see ``MODELS``).
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from . import CACHE
+
+MODEL_DIR = CACHE / "trackers"
+MODELS = {
+    "nano": {
+        "nanotrack_backbone_sim.onnx":
+            "https://raw.githubusercontent.com/HonglinChu/SiamTrackers/master/NanoTrack/models/nanotrackv2/nanotrack_backbone_sim.onnx",
+        "nanotrack_head_sim.onnx":
+            "https://raw.githubusercontent.com/HonglinChu/SiamTrackers/master/NanoTrack/models/nanotrackv2/nanotrack_head_sim.onnx",
+    },
+    "vit": {
+        "object_tracking_vittrack_2023sep.onnx":
+            "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/object_tracking_vittrack/object_tracking_vittrack_2023sep.onnx",
+    },
+}
+
+Box = tuple[float, float, float, float]  # x1, y1, x2, y2 as fractions of the full frame
+
+
+def ensure_models(kind: str) -> dict[str, Path]:
+    """Model files for ``kind``, downloaded into the project cache if missing."""
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    out = {}
+    for name, url in MODELS[kind].items():
+        path = MODEL_DIR / name
+        if not path.exists() or path.stat().st_size < 10_000:
+            tmp = path.with_suffix(".part")
+            urllib.request.urlretrieve(url, tmp)
+            tmp.replace(path)
+        out[name] = path
+    return out
+
+
+def create(kind: str = "vit"):
+    files = ensure_models(kind)
+    if kind == "nano":
+        p = cv2.TrackerNano_Params()
+        p.backbone = str(files["nanotrack_backbone_sim.onnx"])
+        p.neckhead = str(files["nanotrack_head_sim.onnx"])
+        return cv2.TrackerNano_create(p)
+    if kind == "vit":
+        p = cv2.TrackerVit_Params()
+        p.net = str(files["object_tracking_vittrack_2023sep.onnx"])
+        return cv2.TrackerVit_create(p)
+    raise ValueError(kind)
+
+
+def _to_px(box: Box, w: int, h: int) -> tuple[int, int, int, int]:
+    x1, y1, x2, y2 = box
+    x, y = round(x1 * w), round(y1 * h)
+    return x, y, max(round((x2 - x1) * w), 2), max(round((y2 - y1) * h), 2)
+
+
+def _to_frac(rect, w: int, h: int) -> Box:
+    x, y, bw, bh = rect
+    return (min(max(x / w, 0.0), 1.0), min(max(y / h, 0.0), 1.0),
+            min(max((x + bw) / w, 0.0), 1.0), min(max((y + bh) / h, 0.0), 1.0))
+
+
+class BoxTracker:
+    """One box on a frame sequence. ``scale`` shrinks frames first (1.0: full resolution)."""
+
+    def __init__(self, kind: str = "vit", scale: float = 1.0) -> None:
+        self.kind, self.scale = kind, scale
+        self._t = None
+
+    def _prep(self, frame: np.ndarray) -> np.ndarray:
+        if self.scale >= 0.999:
+            return frame
+        return cv2.resize(frame, None, fx=self.scale, fy=self.scale, interpolation=cv2.INTER_AREA)
+
+    def init(self, frame: np.ndarray, box: Box) -> None:
+        img = self._prep(frame)
+        self._t = create(self.kind)
+        self._t.init(img, _to_px(box, img.shape[1], img.shape[0]))
+
+    def update(self, frame: np.ndarray) -> tuple[Box | None, float]:
+        """(box, score 0..1); box None when the tracker reports failure."""
+        img = self._prep(frame)
+        ok, rect = self._t.update(img)
+        score = float(self._t.getTrackingScore())
+        return (_to_frac(rect, img.shape[1], img.shape[0]) if ok else None), score
+
+
+class Appearance:
+    """What the part looked like when it was found, to find it again locally after the tracker lost
+    it (it left the picture, a hand covered it): grayscale template matching at a few sizes on a
+    640-px-wide frame. Cheap and free, unlike asking Claude; it misses a part that was turned over
+    or rotated a lot, which is then left to Claude."""
+
+    WORK = 640  # frame width searched
+    SIZES = (0.8, 0.9, 1.0, 1.12, 1.25)  # the part may have come back nearer or farther
+
+    def __init__(self, frame: np.ndarray, box: Box) -> None:
+        self.k = self.WORK / frame.shape[1]
+        g = self._gray(frame)
+        x, y, w, h = _to_px(box, g.shape[1], g.shape[0])
+        self.tpl = g[y:y + h, x:x + w].copy()
+
+    def _gray(self, frame: np.ndarray) -> np.ndarray:
+        small = cv2.resize(frame, None, fx=self.k, fy=self.k, interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+    def find(self, frame: np.ndarray) -> tuple[Box, float] | None:
+        """Best match (box, score -1..1) on ``frame``, or None if the part is too small to search for."""
+        if min(self.tpl.shape) < 8:
+            return None
+        g = self._gray(frame)
+        best = None
+        for s in self.SIZES:
+            t = cv2.resize(self.tpl, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s != 1.0 else self.tpl
+            th, tw = t.shape
+            if th >= g.shape[0] or tw >= g.shape[1] or min(th, tw) < 8:
+                continue
+            _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(g, t, cv2.TM_CCOEFF_NORMED))
+            if best is None or score > best[1]:
+                best = (_to_frac((x, y, tw, th), g.shape[1], g.shape[0]), float(score))
+        return best
+
+
+@dataclass
+class Track:
+    label: str
+    box: Box
+    score: float
+    lost: bool  # the tracker lost it; ``box`` is where it was last seen
+
+
+class Follower:
+    """Follows one target on a running ``Camera`` in its own thread, at most ``fps`` updates/s.
+
+    ``on_update(track)`` after every update; ``on_lost(track)`` once when the score stays below
+    ``lost_score`` for ``lost_frames`` updates. The box then stays where it was while the part's
+    ``Appearance`` is searched for on the whole frame every ``search_s``; a match of ``match_score``
+    or better starts tracking there again and calls ``on_found(track, score)``. ``reseed`` (a box
+    Claude found) does the same from outside.
+    """
+
+    def __init__(self, camera, on_update=None, on_lost=None, on_found=None, kind: str = "vit",
+                 scale: float = 1.0, fps: float = 20.0, lost_score: float = 0.3, lost_frames: int = 6,
+                 search_s: float = 0.3, match_score: float = 0.7) -> None:
+        self.camera, self.on_update, self.on_lost, self.on_found = camera, on_update, on_lost, on_found
+        self.kind, self.scale, self.fps = kind, scale, fps
+        self.lost_score, self.lost_frames = lost_score, lost_frames
+        self.search_s, self.match_score = search_s, match_score
+        self.track: Track | None = None
+        self.cpu_s = 0.0  # tracker CPU time while following, for the log
+        self.search_cpu_s = 0.0  # local search CPU time while lost
+        self.updates = self.searches = 0
+        self.best_match = 0.0  # best local match since the part was lost, for the log
+        self._tracker: BoxTracker | None = None
+        self._look: Appearance | None = None
+        self._searched = 0.0
+        self._low = 0
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def active(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self, frame: np.ndarray, box: Box, label: str) -> None:
+        self.stop()
+        self.cpu_s = self.search_cpu_s = 0.0
+        self.updates = self.searches = 0
+        self._seed(frame, box, label)
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="tracker", daemon=True)
+        self._thread.start()
+
+    def _seed(self, frame: np.ndarray, box: Box, label: str, look: bool = True) -> None:
+        tracker = BoxTracker(self.kind, self.scale)
+        tracker.init(frame, box)
+        appearance = Appearance(frame, box) if look else None
+        with self._lock:
+            self._tracker, self._low = tracker, 0
+            if appearance is not None:
+                self._look = appearance
+            self.track = Track(label, box, 1.0, False)
+
+    def reseed(self, frame: np.ndarray, box: Box) -> None:
+        """Start again from a box found anew (Claude found the lost part); its look is kept too,
+        since the part may look different now."""
+        self._seed(frame, box, self.track.label if self.track else "")
+
+    def _search(self, frame: np.ndarray, track: Track) -> None:
+        """Lost: look for the part on the whole frame; start tracking again where it matches."""
+        now = time.monotonic()
+        if now - self._searched < self.search_s or self._look is None:
+            return
+        self._searched = now
+        c = time.thread_time()
+        hit = self._look.find(frame)
+        self.search_cpu_s += time.thread_time() - c
+        self.searches += 1
+        if hit:
+            self.best_match = max(self.best_match, hit[1])
+        if not hit or hit[1] < self.match_score:
+            return
+        with self._lock:
+            if self.track is not track:  # reseeded or stopped meanwhile
+                return
+        self._seed(frame, hit[0], track.label, look=False)  # keep the look it was found by
+        if self.on_found:
+            self.on_found(self.track, hit[1])
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2)
+        self._thread = None
+        self.track = None
+
+    def _loop(self) -> None:
+        cv2.setNumThreads(1)
+        period = 1.0 / self.fps
+        _, fid = self.camera.latest()
+        while not self._stop.is_set():
+            t0 = time.monotonic()
+            frame, fid = self.camera.wait_frame(fid, timeout=0.5)
+            if frame is None or self._stop.is_set():
+                continue
+            with self._lock:
+                tracker, track = self._tracker, self.track
+            if track is None:
+                self._stop.wait(0.1)
+                continue
+            if track.lost:  # search locally until found here or reseeded from outside
+                self._search(frame, track)
+                continue
+            c = time.thread_time()
+            box, score = tracker.update(frame)
+            self.cpu_s += time.thread_time() - c
+            self.updates += 1
+            with self._lock:
+                if tracker is not self._tracker:  # reseeded meanwhile
+                    continue
+                self._low = self._low + 1 if (box is None or score < self.lost_score) else 0
+                lost = self._low >= self.lost_frames
+                if lost:
+                    self.best_match = 0.0
+                self.track = Track(track.label, box if (box and not lost) else track.box, score, lost)
+                now = self.track
+            if self.on_update:
+                self.on_update(now)
+            if lost and self.on_lost:
+                self.on_lost(now)
+            self._stop.wait(max(0.0, period - (time.monotonic() - t0)))

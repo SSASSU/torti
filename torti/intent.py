@@ -126,3 +126,29 @@ def match_zoom(text: str) -> tuple[str, str | None, float | None] | None:
     if _ZOOM_OUT.search(t):
         return ("out", None, None)
     return None
+
+
+# Tracking (FR-89a): "이 IC 따라가", "보드 추적해", "인두 트래킹 걸어줘" ... "추적 꺼", "그만 따라가".
+_TRACK_WORD = r"(추적|트래킹|트레킹)"
+_TRACK_STOP = re.compile(_TRACK_WORD + r"\s*(을|를)?\s*(꺼|끄|그만|중지|해제|멈춰|끝|취소|풀어)"
+                         r"|그만\s*따라|따라가지\s*마|따라가기\s*(그만|꺼|멈춰|취소)")
+_TRACK_START = re.compile(r"따라\s*가|따라\s*다녀|" + _TRACK_WORD + r"\s*(해|시작|걸어|켜|하자|좀)|" + _TRACK_WORD + r"$")
+
+
+def match_track(text: str) -> tuple[str, str | None] | None:
+    """("start", target or None) | ("stop", None), or None if not a tracking request."""
+    t = text.strip().rstrip(".!")
+    if len(t) > 30:
+        return None
+    if "?" in t and not re.search(r"(줄래|줘|래요|봐|볼까|할까|래)\s*\?$", t):  # "따라가고 있어?" is a question;
+        # "추적 좀 해볼까?" is a request
+        return None
+    t = t.rstrip("?")
+    if _TRACK_STOP.search(t):
+        return ("stop", None)
+    m = _TRACK_START.search(t)
+    if not m:
+        return None
+    words = [w for w in t[:m.start()].split() if not _ZOOM_FILLER.fullmatch(w)]
+    target = _JOSA_END.sub("", " ".join(words)).strip(" ,")
+    return ("start", target or None)
