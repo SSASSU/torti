@@ -659,6 +659,8 @@ class Engine:
             image_name = self.project.save_capture(jpeg) if self.project else self.history.save_image(turn_id, jpeg)
         if jpeg and wants_pointing(text) and self.pointer:  # precise model marks the spot in parallel
             threading.Thread(target=self._point, args=(jpeg, size, text, source, view_rect), daemon=True).start()
+            # It is on screen already: say only where (asked "핀셋 어디 있어?", it also described tweezers)
+            ask = f"[위치를 묻는 말: 화면에 따로 표시된다. 위치만 한 문장으로 짧게, 그게 무엇인지·생김새는 말하지 않는다]\n{ask}"
 
         self.set_state(THINKING)
         images = jpeg
