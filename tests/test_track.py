@@ -154,7 +154,7 @@ def test_follower_finds_the_part_again_by_its_look():
     back[100:140, 700:750] = frames[0][250:290, 300:350]
     cam = FakeCamera(frames + [empty] * 30 + [back] * 200)
     lost, found = threading.Event(), []
-    f = Follower(cam, on_lost=lambda tr: lost.set(), on_found=lambda tr, s: found.append((tr, s)),
+    f = Follower(cam, on_lost=lambda tr: lost.set(), on_found=lambda tr, s, c: found.append((tr, s)),
                  fps=200, lost_frames=4, search_s=0.01)
     f.start(frames[0], (300 / 960, 250 / 540, 350 / 960, 290 / 540), "IC")
     assert lost.wait(5)
@@ -165,3 +165,18 @@ def test_follower_finds_the_part_again_by_its_look():
     assert found and found[0][1] >= 0.7
     assert found[0][0].box[0] * 960 == pytest.approx(700, abs=6)
     assert found[0][0].box[1] * 540 == pytest.approx(100, abs=6)
+
+
+@models
+def test_a_lookalike_in_other_colors_is_not_taken_for_the_part():
+    # same shape, other colors: shape matching alone took such an object for a lost battery
+    from torti.track import Appearance
+    frames = _frames(1)
+    look = Appearance(frames[0], (300 / 960, 250 / 540, 350 / 960, 290 / 540))
+    _, shape, color = look.find(frames[0])
+    assert shape > 0.95 and color > 0.95
+    rng = np.random.default_rng(1)
+    other = (rng.random((540, 960, 3)) * 60).astype(np.uint8)
+    other[100:140, 700:750] = frames[0][250:290, 300:350][:, :, ::-1]  # blue instead of yellow
+    _, shape, color = look.find(other)
+    assert shape > 0.7 and color < 0.8

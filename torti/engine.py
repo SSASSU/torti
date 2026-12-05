@@ -982,8 +982,8 @@ class Engine:
         self.log(f"추적 놓침: '{track.label}' (점수 {track.score:.2f}), 다시 찾는 중")
         threading.Thread(target=self._refind, args=(self.follower, track), daemon=True).start()
 
-    def _on_track_found(self, track: Track, score: float) -> None:
-        self.log(f"추적 다시 시작: '{track.label}' (화면에서 다시 찾음, 일치 {score:.2f})")
+    def _on_track_found(self, track: Track, shape: float, color: float) -> None:
+        self.log(f"추적 다시 시작: '{track.label}' (화면에서 다시 찾음, 모양 일치 {shape:.2f}, 색 {color:.2f})")
 
     def _refind(self, follower: Follower, lost: Track) -> None:
         """Ask Claude where the lost part is now, now and then, unless the tracker finds it first
@@ -1002,7 +1002,8 @@ class Engine:
                 time.sleep(0.2)
             if not still_lost():
                 return
-            self.log(f"추적 로컬 찾기: {follower.searches}회, 최고 일치 {follower.best_match:.2f} (기준 {follower.match_score})")
+            self.log(f"추적 로컬 찾기: {follower.searches}회, 최고 모양 일치 {follower.best_match:.2f} "
+                     f"색 {follower.best_color:.2f} (기준 {follower.match_score}, {follower.color_score})")
             found = self._find(self.track_query, "다시 찾기")
             if not still_lost():
                 return

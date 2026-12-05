@@ -106,27 +106,40 @@ class BoxTracker:
 class Appearance:
     """What the part looked like when it was found, to find it again locally after the tracker lost
     it (it left the picture, a hand covered it): grayscale template matching at a few sizes on a
-    640-px-wide frame. Cheap and free, unlike asking Claude; it misses a part that was turned over
-    or rotated a lot, which is then left to Claude."""
+    640-px-wide frame, then the colors of the best match compared with the part's. Cheap and free,
+    unlike asking Claude; it misses a part that was turned over or rotated a lot (left to Claude).
+
+    Shape alone is not enough: with a small battery gone from the picture, another object matched
+    0.73 (the battery itself, held in a hand, 0.64). On desk photos the part's own colors correlated
+    0.97-1.00 and the best wrong match's 0.03-0.55, a wrong shape match of 0.74 included."""
 
     WORK = 640  # frame width searched
     SIZES = (0.8, 0.9, 1.0, 1.12, 1.25)  # the part may have come back nearer or farther
 
     def __init__(self, frame: np.ndarray, box: Box) -> None:
         self.k = self.WORK / frame.shape[1]
-        g = self._gray(frame)
-        x, y, w, h = _to_px(box, g.shape[1], g.shape[0])
-        self.tpl = g[y:y + h, x:x + w].copy()
+        small = self._small(frame)
+        x, y, w, h = _to_px(box, small.shape[1], small.shape[0])
+        crop = small[y:y + h, x:x + w]
+        self.tpl = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        self.hist = self._hist(crop)
 
-    def _gray(self, frame: np.ndarray) -> np.ndarray:
-        small = cv2.resize(frame, None, fx=self.k, fy=self.k, interpolation=cv2.INTER_AREA)
-        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    def _small(self, frame: np.ndarray) -> np.ndarray:
+        return cv2.resize(frame, None, fx=self.k, fy=self.k, interpolation=cv2.INTER_AREA)
 
-    def find(self, frame: np.ndarray) -> tuple[Box, float] | None:
-        """Best match (box, score -1..1) on ``frame``, or None if the part is too small to search for."""
+    @staticmethod
+    def _hist(bgr: np.ndarray) -> np.ndarray:
+        """Hue-saturation histogram (18x8), normalized: colors regardless of where they are."""
+        h = cv2.calcHist([cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)], [0, 1], None, [18, 8], [0, 180, 0, 256])
+        return cv2.normalize(h, h, 1, 0, cv2.NORM_L1)
+
+    def find(self, frame: np.ndarray) -> tuple[Box, float, float] | None:
+        """Best shape match on ``frame``: (box, shape score -1..1, color correlation -1..1), or None
+        if the part is too small to search for."""
         if min(self.tpl.shape) < 8:
             return None
-        g = self._gray(frame)
+        small = self._small(frame)
+        g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         best = None
         for s in self.SIZES:
             t = cv2.resize(self.tpl, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s != 1.0 else self.tpl
@@ -135,8 +148,12 @@ class Appearance:
                 continue
             _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(g, t, cv2.TM_CCOEFF_NORMED))
             if best is None or score > best[1]:
-                best = (_to_frac((x, y, tw, th), g.shape[1], g.shape[0]), float(score))
-        return best
+                best = ((x, y, tw, th), float(score))
+        if best is None:
+            return None
+        (x, y, tw, th), score = best
+        color = cv2.compareHist(self.hist, self._hist(small[y:y + th, x:x + tw]), cv2.HISTCMP_CORREL)
+        return _to_frac((x, y, tw, th), g.shape[1], g.shape[0]), score, float(color)
 
 
 @dataclass
@@ -153,22 +170,24 @@ class Follower:
     ``on_update(track)`` after every update; ``on_lost(track)`` once when the score stays below
     ``lost_score`` for ``lost_frames`` updates. The box then stays where it was while the part's
     ``Appearance`` is searched for on the whole frame every ``search_s``; a match of ``match_score``
-    or better starts tracking there again and calls ``on_found(track, score)``. ``reseed`` (a box
+    or better in shape and ``color_score`` in color starts tracking there again and calls
+    ``on_found(track, shape, color)``. ``reseed`` (a box
     Claude found) does the same from outside.
     """
 
     def __init__(self, camera, on_update=None, on_lost=None, on_found=None, kind: str = "vit",
                  scale: float = 1.0, fps: float = 20.0, lost_score: float = 0.3, lost_frames: int = 6,
-                 search_s: float = 0.3, match_score: float = 0.7) -> None:
+                 search_s: float = 0.3, match_score: float = 0.7, color_score: float = 0.8) -> None:
         self.camera, self.on_update, self.on_lost, self.on_found = camera, on_update, on_lost, on_found
         self.kind, self.scale, self.fps = kind, scale, fps
         self.lost_score, self.lost_frames = lost_score, lost_frames
-        self.search_s, self.match_score = search_s, match_score
+        self.search_s, self.match_score, self.color_score = search_s, match_score, color_score
         self.track: Track | None = None
         self.cpu_s = 0.0  # tracker CPU time while following, for the log
         self.search_cpu_s = 0.0  # local search CPU time while lost
         self.updates = self.searches = 0
-        self.best_match = 0.0  # best local match since the part was lost, for the log
+        self.best_match = 0.0  # best local shape match since the part was lost, for the log
+        self.best_color = -1.0  # color correlation at that match
         self._tracker: BoxTracker | None = None
         self._look: Appearance | None = None
         self._searched = 0.0
@@ -215,16 +234,16 @@ class Follower:
         hit = self._look.find(frame)
         self.search_cpu_s += time.thread_time() - c
         self.searches += 1
-        if hit:
-            self.best_match = max(self.best_match, hit[1])
-        if not hit or hit[1] < self.match_score:
+        if hit and hit[1] > self.best_match:
+            self.best_match, self.best_color = hit[1], hit[2]
+        if not hit or hit[1] < self.match_score or hit[2] < self.color_score:
             return
         with self._lock:
             if self.track is not track:  # reseeded or stopped meanwhile
                 return
         self._seed(frame, hit[0], track.label, look=False)  # keep the look it was found by
         if self.on_found:
-            self.on_found(self.track, hit[1])
+            self.on_found(self.track, hit[1], hit[2])
 
     def stop(self) -> None:
         self._stop.set()
@@ -260,7 +279,7 @@ class Follower:
                 self._low = self._low + 1 if (box is None or score < self.lost_score) else 0
                 lost = self._low >= self.lost_frames
                 if lost:
-                    self.best_match = 0.0
+                    self.best_match, self.best_color = 0.0, -1.0
                 self.track = Track(track.label, box if (box and not lost) else track.box, score, lost)
                 now = self.track
             if self.on_update:
