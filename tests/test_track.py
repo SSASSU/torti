@@ -154,7 +154,7 @@ def test_follower_finds_the_part_again_by_its_look():
     back[100:140, 700:750] = frames[0][250:290, 300:350]
     cam = FakeCamera(frames + [empty] * 30 + [back] * 200)
     lost, found = threading.Event(), []
-    f = Follower(cam, on_lost=lambda tr: lost.set(), on_found=lambda tr, s, c: found.append((tr, s)),
+    f = Follower(cam, on_lost=lambda tr: lost.set(), on_found=lambda tr, why: found.append((tr, why)),
                  fps=200, lost_frames=4, search_s=0.01)
     f.start(frames[0], (300 / 960, 250 / 540, 350 / 960, 290 / 540), "IC")
     assert lost.wait(5)
@@ -162,7 +162,7 @@ def test_follower_finds_the_part_again_by_its_look():
     while not found and time.monotonic() < deadline:
         time.sleep(0.01)
     f.stop()
-    assert found and found[0][1] >= 0.7
+    assert found and found[0][1].startswith("모양 일치")
     assert found[0][0].box[0] * 960 == pytest.approx(700, abs=6)
     assert found[0][0].box[1] * 540 == pytest.approx(100, abs=6)
 
@@ -180,3 +180,73 @@ def test_a_lookalike_in_other_colors_is_not_taken_for_the_part():
     other[100:140, 700:750] = frames[0][250:290, 300:350][:, :, ::-1]  # blue instead of yellow
     _, shape, color = look.find(other)
     assert shape > 0.7 and color < 0.8
+
+
+class FakeFinder:
+    """Stands in for refind.GpuFinder: answers with a fixed box once asked."""
+
+    def __init__(self, box, over: float) -> None:
+        self.box, self.over = box, over
+        self.ready = True
+        self.remembered: list[bool] = []
+        self.asked = 0
+
+    def remember(self, frame, box, add=False) -> None:
+        self.remembered.append(add)
+
+    def find(self, frame):
+        self.asked += 1
+        return (self.box, 0.9, self.over) if self.box else None
+
+
+def _lost_and_back(finder, back_at=(700, 100)):
+    frames = _frames(10)
+    rng = np.random.default_rng(0)
+    empty = (rng.random((540, 960, 3)) * 60).astype(np.uint8)
+    back = empty.copy()
+    x, y = back_at
+    back[y:y + 40, x:x + 50] = np.rot90(frames[0][250:290, 300:350], 2)  # turned over: shape won't match
+    cam = FakeCamera(frames + [empty] * 30 + [back] * 200)
+    lost, found = threading.Event(), []
+    f = Follower(cam, on_lost=lambda tr: lost.set(), on_found=lambda tr, why: found.append((tr, why)),
+                 fps=200, lost_frames=4, search_s=10, finder=finder)
+    f.start(frames[0], (300 / 960, 250 / 540, 350 / 960, 290 / 540), "IC")
+    assert lost.wait(5)
+    deadline = time.monotonic() + 3
+    while not found and time.monotonic() < deadline:
+        time.sleep(0.01)
+    f.stop()
+    return found
+
+
+@models
+def test_follower_finds_the_part_again_on_the_gpu():
+    finder = FakeFinder((700 / 960, 100 / 540, 750 / 960, 140 / 540), over=0.06)
+    found = _lost_and_back(finder)
+    assert finder.remembered == [False]  # the first look, given when tracking started
+    assert found and found[0][1].startswith("GPU")
+    assert found[0][0].box[0] * 960 == pytest.approx(700, abs=6)
+
+
+@models
+def test_a_gpu_answer_too_close_to_a_wrong_one_is_not_taken():
+    finder = FakeFinder((700 / 960, 100 / 540, 750 / 960, 140 / 540), over=0.01)
+    assert not _lost_and_back(finder)
+    assert finder.asked > 0
+
+
+@models
+def test_a_gpu_answer_in_other_colors_is_not_taken():
+    finder = FakeFinder((100 / 960, 400 / 540, 150 / 960, 440 / 540), over=0.08)  # empty noise there
+    assert not _lost_and_back(finder)
+
+
+@models
+def test_a_claude_reseed_adds_a_look_to_the_gpu_finder():
+    finder = FakeFinder(None, 0.0)
+    frames = _frames(2)
+    f = Follower(FakeCamera(frames * 50), fps=200, finder=finder)
+    f.start(frames[0], (300 / 960, 250 / 540, 350 / 960, 290 / 540), "IC")
+    f.reseed(frames[1], (310 / 960, 250 / 540, 360 / 960, 290 / 540))
+    f.stop()
+    assert finder.remembered == [False, True]

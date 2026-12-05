@@ -28,11 +28,12 @@ from .intent import match_approval, match_command, match_note, match_track, matc
 from .paths import data_dir, history_dir, workspace_dir
 from .project import Project, gh_available, load_state, save_state
 from .prompts import build_system_prompt
+from .refind import GpuFinder
 from .sessions import SessionInfo, default_projects_dir, find_session, recent_exchanges, sessions_for
 from .sounds import Earcons
 from .speech_text import SentenceSplitter, speakable, times_ko
 from .stt import DEFAULT_PROMPT, WhisperStt
-from . import tts_neural, voices
+from . import refind, tts_neural, voices
 from .track import Follower, Track
 from .tts import SapiTts
 from .visual import Pointer, TagFilter, wants_pointing
@@ -86,6 +87,8 @@ class Engine:
         self.last_photo_at = 0.0  # when the camera photo was last sent (short follow-ups get one too)
         self.follower: Follower | None = None  # follows a part Claude found, while asked (FR-89a)
         self.track_query = ""  # what was asked for, to find it again when the tracker loses it
+        self.finder: GpuFinder | None = None  # GPU re-finding of a lost part, started on first use
+        self._track_lost_at = 0.0
         self.session: SessionInfo | None = None  # a resumed Claude Code session, if any
         self.wake: WakeListener | None = None  # listens for "토르티, …" while idle (settings.wake)
         self.sync_lock = threading.Lock()
@@ -491,6 +494,8 @@ class Engine:
             self.worker.close()
         if self.follower:
             self.follower.stop()
+        if self.finder:
+            self.finder.close()
         if self.project:
             self.sync(announce=False)  # FR-55: push the day's log on exit
         if self.camera:
@@ -958,20 +963,34 @@ class Engine:
     def _start_track(self, frame, box, label: str, query: str) -> None:
         if self.follower is None:
             self.follower = Follower(self.camera, on_update=self._on_track, on_lost=self._on_track_lost,
-                                     on_found=self._on_track_found)
+                                     on_found=self._on_track_found, finder=self._gpu_finder())
         self.track_query = query or label
         self.follower.start(frame, box, label)
         self.log(f"추적 시작: '{label}'")
+
+    def _gpu_finder(self) -> GpuFinder | None:
+        """GPU re-finding (refind.py), started with the first tracking command and kept up."""
+        if not refind.available():
+            self.log("추적: .venv-tts가 없어 GPU 다시 찾기 없이 추적합니다")
+            return None
+        if self.finder is None:
+            def ready(f: GpuFinder) -> None:
+                self.log(f"추적 GPU 다시 찾기 실패: {f.error}" if f.error
+                         else f"추적 GPU 다시 찾기 준비 ({f.load_s}s)")
+            self.finder = GpuFinder(on_ready=ready)
+            self.finder.start()
+        return self.finder
 
     def _stop_track(self, why: str) -> None:
         f = self.follower
         if not f or not f.active:
             return
         label = f.track.label if f.track else ""
-        n, cpu, m, search = f.updates, f.cpu_s, f.searches, f.search_cpu_s
+        n, cpu, m, search, g = f.updates, f.cpu_s, f.searches, f.search_cpu_s, f.gpu_searches
         f.stop()
         self.log(f"추적 끝 ({why}): '{label}', {n}회 갱신, 1회 CPU {cpu / max(n, 1) * 1000:.1f}ms"
-                 + (f", 다시 찾기 {m}회 1회 CPU {search / m * 1000:.1f}ms" if m else ""))
+                 + (f", 다시 찾기 {m}회 1회 CPU {search / m * 1000:.1f}ms" if m else "")
+                 + (f", GPU 다시 찾기 {g}회" if g else ""))
 
     def _on_track(self, track: Track) -> None:
         """Tracker thread, every update: a zoomed view glides along with the part."""
@@ -979,11 +998,13 @@ class Engine:
             self.zoom.follow(track.box)
 
     def _on_track_lost(self, track: Track) -> None:
+        self._track_lost_at = time.monotonic()
         self.log(f"추적 놓침: '{track.label}' (점수 {track.score:.2f}), 다시 찾는 중")
         threading.Thread(target=self._refind, args=(self.follower, track), daemon=True).start()
 
-    def _on_track_found(self, track: Track, shape: float, color: float) -> None:
-        self.log(f"추적 다시 시작: '{track.label}' (화면에서 다시 찾음, 모양 일치 {shape:.2f}, 색 {color:.2f})")
+    def _on_track_found(self, track: Track, why: str) -> None:
+        lost_s = time.monotonic() - self._track_lost_at if self._track_lost_at else 0.0
+        self.log(f"추적 다시 시작: '{track.label}' (화면에서 다시 찾음 {lost_s:.1f}s, {why})")
 
     def _refind(self, follower: Follower, lost: Track) -> None:
         """Ask Claude where the lost part is now, now and then, unless the tracker finds it first
@@ -1003,7 +1024,10 @@ class Engine:
             if not still_lost():
                 return
             self.log(f"추적 로컬 찾기: {follower.searches}회, 최고 모양 일치 {follower.best_match:.2f} "
-                     f"색 {follower.best_color:.2f} (기준 {follower.match_score}, {follower.color_score})")
+                     f"색 {follower.best_color:.2f} (기준 {follower.match_score}, {follower.color_score})"
+                     + (f"; GPU {follower.gpu_searches}회, 최고 +{follower.best_gpu[0]:.2f} "
+                        f"색 {follower.best_gpu[1]:.2f} (기준 +{follower.gpu_margin}, {follower.gpu_color})"
+                        if follower.gpu_searches else ""))
             found = self._find(self.track_query, "다시 찾기")
             if not still_lost():
                 return

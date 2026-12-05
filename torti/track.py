@@ -155,6 +155,15 @@ class Appearance:
         color = cv2.compareHist(self.hist, self._hist(small[y:y + th, x:x + tw]), cv2.HISTCMP_CORREL)
         return _to_frac((x, y, tw, th), g.shape[1], g.shape[0]), score, float(color)
 
+    def color(self, frame: np.ndarray, box: Box) -> float:
+        """Color correlation of ``box`` on ``frame`` with the part (-1..1)."""
+        small = self._small(frame)
+        x, y, w, h = _to_px(box, small.shape[1], small.shape[0])
+        crop = small[y:y + h, x:x + w]
+        if crop.size == 0:
+            return -1.0
+        return float(cv2.compareHist(self.hist, self._hist(crop), cv2.HISTCMP_CORREL))
+
 
 @dataclass
 class Track:
@@ -168,17 +177,23 @@ class Follower:
     """Follows one target on a running ``Camera`` in its own thread, at most ``fps`` updates/s.
 
     ``on_update(track)`` after every update; ``on_lost(track)`` once when the score stays below
-    ``lost_score`` for ``lost_frames`` updates. The box then stays where it was while the part's
-    ``Appearance`` is searched for on the whole frame every ``search_s``; a match of ``match_score``
-    or better in shape and ``color_score`` in color starts tracking there again and calls
-    ``on_found(track, shape, color)``. ``reseed`` (a box
-    Claude found) does the same from outside.
+    ``lost_score`` for ``lost_frames`` updates. The box then stays where it was while the part is
+    searched for on the whole frame: by ``finder`` (``refind.GpuFinder``, every frame, ~0.1 s each)
+    when it is ready, a box ``gpu_margin`` above a wrong answer's level and ``gpu_color`` in color;
+    and by its ``Appearance`` every ``search_s``, a match of ``match_score`` or better in shape and
+    ``color_score`` in color. Either starts tracking there again and calls ``on_found(track, why)``.
+    ``reseed`` (a box Claude found) does the same from outside.
+
+    GPU thresholds from synthetic desk photos (``spike/refind_gpu.py``): the part turned or scaled
+    scored 0.04-0.11 above the best wrong box with the part gone, colors 0.80-1.00 vs 0.34-0.67.
     """
 
     def __init__(self, camera, on_update=None, on_lost=None, on_found=None, kind: str = "vit",
                  scale: float = 1.0, fps: float = 20.0, lost_score: float = 0.3, lost_frames: int = 6,
-                 search_s: float = 0.3, match_score: float = 0.7, color_score: float = 0.8) -> None:
+                 search_s: float = 0.3, match_score: float = 0.7, color_score: float = 0.8,
+                 finder=None, gpu_margin: float = 0.03, gpu_color: float = 0.75) -> None:
         self.camera, self.on_update, self.on_lost, self.on_found = camera, on_update, on_lost, on_found
+        self.finder, self.gpu_margin, self.gpu_color = finder, gpu_margin, gpu_color
         self.kind, self.scale, self.fps = kind, scale, fps
         self.lost_score, self.lost_frames = lost_score, lost_frames
         self.search_s, self.match_score, self.color_score = search_s, match_score, color_score
@@ -188,6 +203,8 @@ class Follower:
         self.updates = self.searches = 0
         self.best_match = 0.0  # best local shape match since the part was lost, for the log
         self.best_color = -1.0  # color correlation at that match
+        self.gpu_searches = 0
+        self.best_gpu = (-1.0, -1.0)  # best GPU margin since the part was lost, and its color
         self._tracker: BoxTracker | None = None
         self._look: Appearance | None = None
         self._searched = 0.0
@@ -203,16 +220,18 @@ class Follower:
     def start(self, frame: np.ndarray, box: Box, label: str) -> None:
         self.stop()
         self.cpu_s = self.search_cpu_s = 0.0
-        self.updates = self.searches = 0
+        self.updates = self.searches = self.gpu_searches = 0
         self._seed(frame, box, label)
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="tracker", daemon=True)
         self._thread.start()
 
-    def _seed(self, frame: np.ndarray, box: Box, label: str, look: bool = True) -> None:
+    def _seed(self, frame: np.ndarray, box: Box, label: str, look: bool = True, add: bool = False) -> None:
         tracker = BoxTracker(self.kind, self.scale)
         tracker.init(frame, box)
         appearance = Appearance(frame, box) if look else None
+        if look and self.finder is not None:
+            self.finder.remember(frame, box, add=add)
         with self._lock:
             self._tracker, self._low = tracker, 0
             if appearance is not None:
@@ -222,12 +241,25 @@ class Follower:
     def reseed(self, frame: np.ndarray, box: Box) -> None:
         """Start again from a box found anew (Claude found the lost part); its look is kept too,
         since the part may look different now."""
-        self._seed(frame, box, self.track.label if self.track else "")
+        self._seed(frame, box, self.track.label if self.track else "", add=True)
 
     def _search(self, frame: np.ndarray, track: Track) -> None:
         """Lost: look for the part on the whole frame; start tracking again where it matches."""
+        if self._look is None:
+            return
+        if self.finder is not None and self.finder.ready:
+            hit = self.finder.find(frame)
+            self.gpu_searches += 1
+            if hit:
+                box, _, over = hit
+                color = self._look.color(frame, box)
+                if over > self.best_gpu[0]:
+                    self.best_gpu = (over, color)
+                if over >= self.gpu_margin and color >= self.gpu_color:
+                    self._found(frame, box, track, f"GPU 일치 +{over:.2f}, 색 {color:.2f}")
+                    return
         now = time.monotonic()
-        if now - self._searched < self.search_s or self._look is None:
+        if now - self._searched < self.search_s:
             return
         self._searched = now
         c = time.thread_time()
@@ -238,12 +270,15 @@ class Follower:
             self.best_match, self.best_color = hit[1], hit[2]
         if not hit or hit[1] < self.match_score or hit[2] < self.color_score:
             return
+        self._found(frame, hit[0], track, f"모양 일치 {hit[1]:.2f}, 색 {hit[2]:.2f}")
+
+    def _found(self, frame: np.ndarray, box: Box, track: Track, why: str) -> None:
         with self._lock:
             if self.track is not track:  # reseeded or stopped meanwhile
                 return
-        self._seed(frame, hit[0], track.label, look=False)  # keep the look it was found by
+        self._seed(frame, box, track.label, look=False)  # keep the look it was found by
         if self.on_found:
-            self.on_found(self.track, hit[1], hit[2])
+            self.on_found(self.track, why)
 
     def stop(self) -> None:
         self._stop.set()
@@ -280,6 +315,7 @@ class Follower:
                 lost = self._low >= self.lost_frames
                 if lost:
                     self.best_match, self.best_color = 0.0, -1.0
+                    self.best_gpu = (-1.0, -1.0)
                 self.track = Track(track.label, box if (box and not lost) else track.box, score, lost)
                 now = self.track
             if self.on_update:
