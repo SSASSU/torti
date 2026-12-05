@@ -236,3 +236,77 @@ def test_camera_explains_a_rate_below_its_mode(monkeypatch):
     reports = _rate_reports(monkeypatch, period=1 / 20, nominal=60)
     measured = [r for r in reports if "실측" in r]
     assert len(measured) == 1 and "60fps" in measured[0] and "조명" in measured[0]
+
+
+def _fake_capture(cv2, frames):
+    """A capture whose read() hands out ``frames()`` every 5 ms; counts how often it was opened."""
+    class FakeCapture:
+        opened = 0
+
+        def __init__(self, *a) -> None:
+            FakeCapture.opened += 1
+
+        def isOpened(self):  # noqa: N802 - OpenCV's name
+            return True
+
+        def release(self) -> None:
+            pass
+
+        def set(self, *a) -> bool:
+            return True
+
+        def get(self, prop):
+            return {cv2.CAP_PROP_FOURCC: 0x32595559, cv2.CAP_PROP_FRAME_WIDTH: 64,
+                    cv2.CAP_PROP_FRAME_HEIGHT: 36, cv2.CAP_PROP_FPS: 60}.get(prop, -1)
+
+        def read(self):
+            time.sleep(0.005)
+            return True, frames()
+
+    return FakeCapture
+
+
+def _wait(cond, seconds=5.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while not cond() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return cond()
+
+
+def test_camera_reconnects_when_asked(monkeypatch):
+    import cv2
+
+    import torti.camera as camera
+
+    rng = np.random.default_rng(0)
+    fake = _fake_capture(cv2, lambda: rng.integers(0, 255, (36, 64, 3), np.uint8))
+    monkeypatch.setattr(camera.cv2, "VideoCapture", fake)
+    reports = []
+    cam = camera.Camera(index=0, on_change=reports.append)
+    assert cam.open(timeout=2.0)
+    cam.reconnect()
+    assert _wait(lambda: fake.opened == 2 and cam.connected)
+    cam.close()
+    assert cam.reconnects == 1 and any("다시 연결" in r for r in reports)
+
+
+def test_camera_reconnects_a_stuck_picture(monkeypatch):
+    import cv2
+
+    import torti.camera as camera
+
+    rng = np.random.default_rng(0)
+    stuck = np.full((36, 64, 3), 90, np.uint8)
+    start = time.monotonic()
+    # live noise for 0.3 s, then the same picture over and over (a stuck driver)
+    fake = _fake_capture(cv2, lambda: rng.integers(0, 255, (36, 64, 3), np.uint8)
+                         if time.monotonic() - start < 0.3 else stuck)
+    monkeypatch.setattr(camera.cv2, "VideoCapture", fake)
+    monkeypatch.setattr(camera.Camera, "FROZEN_S", 0.3)
+    monkeypatch.setattr(camera.Camera, "FROZEN_EVERY", 5)
+    reports = []
+    cam = camera.Camera(index=0, on_change=reports.append)
+    assert cam.open(timeout=2.0)
+    assert _wait(lambda: fake.opened >= 2)
+    cam.close()
+    assert any("멈춤" in r for r in reports)

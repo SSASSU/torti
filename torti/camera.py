@@ -72,6 +72,8 @@ class Camera:
     STALE_S = 2.0  # a frame older than this is not the desk any more
     GIVE_UP_S = 1.5  # this long without frames: close and reconnect
     RATE_SKIP, RATE_S = 10, 2.0  # after a connect: frames to skip, then seconds to count for the measured rate
+    FROZEN_S = 3.0  # frames still coming but all the same this long: the driver is stuck, reconnect
+    FROZEN_EVERY = 15  # compare a few pixels every this many frames (a live sensor always has noise)
 
     def __init__(self, want: str | None = None, width: int = 1920, height: int = 1080,
                  backend: str = "dshow", index: int | None = None, on_change=None) -> None:
@@ -95,6 +97,7 @@ class Camera:
         self._running = False
         self._thread: threading.Thread | None = None
         self._recent: collections.deque[np.ndarray] = collections.deque(maxlen=8)  # for snapshot_still
+        self._reset = threading.Event()  # reconnect() asks the capture thread to start over
 
     def _pick(self) -> bool:
         """Find the device again; a replugged camera can come back under another index."""
@@ -170,11 +173,28 @@ class Camera:
             except Exception:  # noqa: BLE001 - logging must not stop capture
                 pass
 
+    def reconnect(self) -> None:
+        """Close and open the camera again (asked for by voice, or a picture that stopped moving)."""
+        self._reset.set()
+
+    def _sample(self, frame: np.ndarray) -> np.ndarray:
+        """A few hundred pixels, to tell a stuck picture from a live one cheaply (~0.05 ms)."""
+        return cv2.resize(frame, (64, 36), interpolation=cv2.INTER_NEAREST)
+
     def _loop(self) -> None:
         failing_since: float | None = None
         first = True
         rate: list | None = None  # [frames seen, start time] while measuring the frame rate after a connect
+        sample, same_since, n = None, None, 0  # stuck-picture check
         while self._running:
+            if self._reset.is_set():
+                self._reset.clear()
+                if self._cap is not None:
+                    self._cap.release()
+                    self._cap = None
+                    first = False
+                sample, same_since = None, None
+                self._report(f"카메라 다시 연결: {self.name or self.index}")
             cap = self._cap
             if cap is None:
                 if not first:
@@ -192,6 +212,18 @@ class Camera:
                 if turn is not None:  # ~1 ms at 1080p
                     frame = cv2.rotate(frame, turn)
                 failing_since = None
+                n += 1
+                if n % self.FROZEN_EVERY == 0:
+                    s = self._sample(frame)
+                    if sample is not None and s.shape == sample.shape and np.array_equal(s, sample):
+                        same_since = same_since or time.monotonic()
+                        if time.monotonic() - same_since > self.FROZEN_S:
+                            self._report(f"카메라 화면 멈춤: {self.name or self.index} - 다시 연결합니다")
+                            self._reset.set()
+                            continue
+                    else:
+                        same_since = None
+                    sample = s
                 with self._lock:
                     self._frame, self._frame_time = frame, time.monotonic()
                     self._recent.append(frame)

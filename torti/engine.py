@@ -1011,6 +1011,12 @@ class Engine:
             self.tts.say(self.worker.undo().message if self.worker else "되돌릴 작업이 없어요.")
         elif cmd in ("voice_female", "voice_male"):
             self.tts.say(self.set_voice("female" if cmd == "voice_female" else "male"))
+        elif cmd == "reconnect_camera":
+            if self.camera:
+                self.camera.reconnect()
+                self.tts.say("카메라 다시 연결할게요.")
+            else:
+                self.tts.say("연결된 카메라가 없어요.")
         elif cmd == "rotate":
             deg = self.rotate_camera()
             self.tts.say("화면을 뒤집었어요." if deg else "화면을 원래대로 돌렸어요.")
